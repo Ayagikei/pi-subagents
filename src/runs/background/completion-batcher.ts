@@ -59,11 +59,9 @@ export function resolveCompletionBatchConfig(
 	};
 }
 
-type TimerHandle = unknown;
-
 interface TimerApi {
-	setTimeout(handler: () => void, delayMs: number): TimerHandle;
-	clearTimeout(handle: TimerHandle): void;
+	setTimeout(handler: () => void, delayMs: number): unknown;
+	clearTimeout(handle: unknown): void;
 }
 
 const defaultTimers: TimerApi = {
@@ -71,7 +69,7 @@ const defaultTimers: TimerApi = {
 	clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
 
-function unrefHandle(handle: TimerHandle): void {
+function unrefHandle(handle: unknown): void {
 	if (handle && typeof handle === "object" && "unref" in handle && typeof (handle as { unref: unknown }).unref === "function") {
 		(handle as { unref: () => void }).unref();
 	}
@@ -85,7 +83,7 @@ export interface CompletionBatcherOptions<T> {
 }
 
 export interface CompletionBatcher<T> {
-	/** Add a batchable item. Emits immediately when batching is disabled. */
+	/** Emits immediately when batching is disabled. */
 	push(item: T): void;
 	/** Emit any held items immediately as a single group. */
 	flush(): void;
@@ -94,9 +92,8 @@ export interface CompletionBatcher<T> {
 }
 
 /**
- * Create a completion batcher. The batcher is single-use per registration: it
- * holds at most one open group. `flush` forces emission; `dispose` tears down
- * timers for reload/shutdown without emitting.
+ * The batcher is single-use per registration: it holds at most one open group.
+ * `flush` forces emission; `dispose` tears down timers for reload/shutdown without emitting.
  */
 export function createCompletionBatcher<T>(options: CompletionBatcherOptions<T>): CompletionBatcher<T> {
 	const timers = options.timers ?? defaultTimers;
@@ -114,8 +111,8 @@ export function createCompletionBatcher<T>(options: CompletionBatcherOptions<T>)
 	}
 
 	let pending: T[] = [];
-	let debounceTimer: TimerHandle | null = null;
-	let maxWaitTimer: TimerHandle | null = null;
+	let debounceTimer: unknown | null = null;
+	let maxWaitTimer: unknown | null = null;
 	let straggler = false;
 	let lastEmitAt: number | null = null;
 

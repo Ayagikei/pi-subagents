@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import {
+	HERDR_FOREGROUND_CONTROL_CHANGED_EVENT,
 	registerHerdrStatusBridge,
 	type HerdrStatusBridgeEvents,
+	type HerdrStatusRun,
 } from "../../src/integrations/herdr-status.ts";
 import { projectActiveHerdrRuns } from "../../src/extension/index.ts";
+import { beginForegroundChild, finishForegroundChild } from "../../src/runs/foreground/foreground-control.ts";
 import type { SubagentState } from "../../src/shared/types.ts";
 import {
 	SUBAGENT_ASYNC_COMPLETE_EVENT,
@@ -82,6 +85,7 @@ describe("Herdr status bridge", () => {
 			status: "running",
 			mode: "workflow",
 			agents: ["workflow"],
+			steps: [{ agent: "reviewer", status: "running", label: "Review auth" }],
 		});
 		state.foregroundControls.set("child-1", {
 			runId: "child-1",
@@ -101,9 +105,155 @@ describe("Herdr status bridge", () => {
 
 		assert.deepEqual(projectActiveHerdrRuns(state), [{
 			id: "workflow-1",
+			coordinator: true,
 			agents: ["reviewer"],
+			taskLabel: "Review auth",
 			needsAttention: true,
 		}]);
+	});
+
+	it("counts a workflow async child once instead of also counting the coordinator", () => {
+		const state = stateForTest();
+		state.asyncJobs.set("workflow-1", {
+			asyncId: "workflow-1",
+			asyncDir: "/tmp/workflow-1",
+			status: "running",
+			mode: "workflow",
+			agents: ["workflow"],
+			steps: [],
+		});
+		state.asyncJobs.set("child-1", {
+			asyncId: "child-1",
+			asyncDir: "/tmp/child-1",
+			status: "running",
+			mode: "single",
+			agents: ["reviewer"],
+			parentWorkflowRunId: "workflow-1",
+		});
+
+		assert.deepEqual(projectActiveHerdrRuns(state), [
+			{ id: "workflow-1", coordinator: true, agents: [], needsAttention: false },
+			{ id: "child-1", agents: ["reviewer"], needsAttention: false },
+		]);
+	});
+
+	it("publishes foreground workflow child start and finish without the periodic refresh", async () => {
+		// Covers the bridge subscription only; the event is emitted by hand here.
+		const state = stateForTest();
+		state.asyncJobs.set("workflow-1", {
+			asyncId: "workflow-1", asyncDir: "/tmp/workflow-1", status: "running",
+			mode: "workflow", agents: ["workflow"],
+		});
+		const events = new FakeEvents();
+		const commands: string[][] = [];
+		const bridge = registerHerdrStatusBridge({
+			events,
+			env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
+			getRuns: () => projectActiveHerdrRuns(state),
+			runHerdr: (args) => commands.push([...args]),
+			refreshMs: 0,
+		});
+		bridge.sessionStarted({ hasUI: true, runs: projectActiveHerdrRuns(state) });
+		await bridge.flush();
+		assert.ok(commands.at(-1)?.includes("summary=⏳ 0 subagents"));
+
+		state.foregroundControls.set("child-1", {
+			runId: "child-1", parentWorkflowRunId: "workflow-1", mode: "single",
+			startedAt: 10, updatedAt: 10,
+		});
+		const control = state.foregroundControls.get("child-1")!;
+		beginForegroundChild(control, { index: 0, agent: "reviewer", authoredTask: "review", effectivePrompt: "review", interrupt: () => true });
+		events.emit(HERDR_FOREGROUND_CONTROL_CHANGED_EVENT, { runId: "workflow-1" });
+		await bridge.flush();
+		assert.ok(commands.at(-1)?.includes("summary=⏳ 1 subagent (reviewer)"));
+
+		finishForegroundChild(control, 0);
+		events.emit(HERDR_FOREGROUND_CONTROL_CHANGED_EVENT, { runId: "workflow-1" });
+		await bridge.flush();
+		assert.ok(commands.at(-1)?.includes("summary=⏳ 0 subagents"));
+		bridge.dispose();
+	});
+
+	it("keeps child IDs live for attention and completion after a workflow refresh", async () => {
+		const events = new FakeEvents();
+		const commands: string[][] = [];
+		const coordinator = { id: "workflow-1", coordinator: true as const, agents: [] };
+		const child = { id: "child-1", agents: ["reviewer"] };
+		let authoritativeRuns: HerdrStatusRun[] = [coordinator];
+		const bridge = registerHerdrStatusBridge({
+			events,
+			env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
+			getRuns: () => authoritativeRuns,
+			runHerdr: (args) => commands.push([...args]),
+			refreshMs: 0,
+		});
+		bridge.sessionStarted({ hasUI: true, runs: [coordinator] });
+		authoritativeRuns = [coordinator, child];
+		bridge.syncRuns();
+		await bridge.flush();
+		assert.ok(commands.at(-1)?.includes("summary=⏳ 1 subagent (reviewer)"));
+		events.emit(SUBAGENT_CONTROL_EVENT, {
+			source: "async", noticeText: "reviewer needs attention",
+			event: { type: "needs_attention", runId: "child-1" },
+		});
+		await bridge.flush();
+		assert.ok(commands.at(-1)?.includes("summary=⏳ 1 subagent (reviewer) ⚠"));
+		events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, { runId: "child-1" });
+		authoritativeRuns = [coordinator];
+		await bridge.flush();
+		assert.ok(commands.at(-1)?.includes("summary=⏳ 0 subagents"));
+		bridge.dispose();
+	});
+
+	it("synchronizes runs discovered outside lifecycle events", async () => {
+		const events = new FakeEvents();
+		const commands: string[][] = [];
+		const bridge = registerHerdrStatusBridge({
+			events,
+			env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
+			getRuns: () => [{ id: "restored-run", agent: "worker" }],
+			runHerdr: (args) => commands.push([...args]),
+			refreshMs: 0,
+		});
+		bridge.sessionStarted({ hasUI: true, runs: [] });
+
+		bridge.syncRuns();
+		await bridge.flush();
+
+		assert.equal(commands.length, 1);
+		assert.ok(commands[0]?.includes("summary=⏳ 1 subagent (worker)"));
+
+		bridge.dispose();
+	});
+
+	it("does not count the workflow coordinator's own start event as a running leaf", async () => {
+		const events = new FakeEvents();
+		const commands: string[][] = [];
+		const busyEvents: unknown[] = [];
+		events.on("herdr:busy", (payload) => busyEvents.push(payload));
+		const bridge = registerHerdrStatusBridge({
+			events,
+			env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
+			runHerdr: (args) => commands.push([...args]),
+			refreshMs: 0,
+		});
+		bridge.sessionStarted({ hasUI: true, runs: [] });
+
+		events.emit(SUBAGENT_ASYNC_STARTED_EVENT, { id: "workflow-1", mode: "workflow", agent: "workflow" });
+		await bridge.flush();
+
+		// The coordinator is active (busy stays raised) but contributes zero leaves.
+		assert.deepEqual(busyEvents, [{ active: true, label: "⏳ 0 subagents" }]);
+		assert.ok(commands[0]?.includes("summary=⏳ 0 subagents"));
+		assert.ok(!commands[0]?.join(" ").includes("workflow"));
+
+		events.emit(SUBAGENT_ASYNC_STARTED_EVENT, { id: "child-1", agent: "reviewer" });
+		await bridge.flush();
+
+		assert.deepEqual(busyEvents.at(-1), { active: true, label: "⏳ 1 subagent (reviewer)" });
+		assert.ok(commands[1]?.includes("summary=⏳ 1 subagent (reviewer)"));
+
+		bridge.dispose();
 	});
 
 	it("reports an async run as visible and semantically busy", async () => {
@@ -196,27 +346,47 @@ describe("Herdr status bridge", () => {
 		bridge.dispose();
 	});
 
-	it("marks an async run blocked until the parent agent wakes", () => {
+	it("never raises Herdr's human-blocked state for child attention", async () => {
 		const events = new FakeEvents();
+		const commands: string[][] = [];
 		const blockedEvents: unknown[] = [];
 		events.on("herdr:blocked", (payload) => blockedEvents.push(payload));
 		const bridge = registerHerdrStatusBridge({
 			events,
 			env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
-			runHerdr: () => {},
+			runHerdr: (args) => commands.push([...args]),
+			refreshMs: 0,
+		});
+		bridge.sessionStarted({ hasUI: true, runs: [{ id: "run-restored", agent: "reviewer", needsAttention: true }] });
+		await bridge.flush();
+		assert.ok(commands.at(-1)?.includes("summary=⏳ 1 subagent (reviewer) ⚠"));
+
+		bridge.agentStarted();
+		events.emit(SUBAGENT_ASYNC_STARTED_EVENT, { id: "run-1", agent: "worker" });
+		events.emit(SUBAGENT_CONTROL_EVENT, {
+			source: "async",
+			noticeText: "Worker is waiting for a supervisor reply",
+			event: { type: "needs_attention", runId: "run-1", reason: "supervisor_request" },
+		});
+		await bridge.flush();
+		assert.ok(commands.at(-1)?.includes("summary=⏳ 2 subagents (reviewer, worker) ⚠"));
+		assert.deepEqual(blockedEvents, []);
+
+		bridge.dispose();
+	});
+
+	it("marks attention in the label until the parent agent wakes", async () => {
+		const events = new FakeEvents();
+		const commands: string[][] = [];
+		const bridge = registerHerdrStatusBridge({
+			events,
+			env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
+			runHerdr: (args) => commands.push([...args]),
 			refreshMs: 0,
 		});
 		bridge.sessionStarted({ hasUI: true, runs: [] });
 
 		events.emit(SUBAGENT_ASYNC_STARTED_EVENT, { id: "run-1", agent: "worker" });
-		events.emit(SUBAGENT_CONTROL_EVENT, {
-			source: "async",
-			noticeText: "worker needs attention",
-			event: {
-				type: "needs_attention",
-				runId: "run-1",
-			},
-		});
 		events.emit(SUBAGENT_CONTROL_EVENT, {
 			source: "async",
 			event: { type: "active_long_running", runId: "run-1" },
@@ -225,34 +395,37 @@ describe("Herdr status bridge", () => {
 			source: "foreground",
 			event: { type: "needs_attention", runId: "run-1" },
 		});
+		await bridge.flush();
+		assert.ok(commands.at(-1)?.includes("summary=⏳ 1 subagent (worker)"));
+		events.emit(SUBAGENT_CONTROL_EVENT, {
+			source: "async",
+			event: { type: "needs_attention", runId: "run-1" },
+		});
+		await bridge.flush();
+		assert.ok(commands.at(-1)?.includes("summary=⏳ 1 subagent (worker) ⚠"));
 		bridge.agentStarted();
-
-		assert.deepEqual(blockedEvents, [
-			{ active: true, label: "worker needs attention" },
-			{ active: false },
-		]);
+		await bridge.flush();
+		assert.ok(commands.at(-1)?.includes("summary=⏳ 1 subagent (worker)"));
 
 		bridge.dispose();
 	});
 
 	it("does not resurrect acknowledged attention during TTL reconciliation", async () => {
 		const events = new FakeEvents();
-		const blockedEvents: unknown[] = [];
+		const commands: string[][] = [];
 		const intervals = new FakeIntervals();
 		let authoritativeRuns = [{ id: "run-1", agent: "worker", needsAttention: false }];
-		events.on("herdr:blocked", (payload) => blockedEvents.push(payload));
 		const bridge = registerHerdrStatusBridge({
 			events,
 			env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
 			getRuns: () => authoritativeRuns,
-			runHerdr: () => {},
+			runHerdr: (args) => commands.push([...args]),
 			refreshMs: 45_000,
 			timers: intervals.timers,
 		});
 		bridge.sessionStarted({ hasUI: true, runs: authoritativeRuns });
 		events.emit(SUBAGENT_CONTROL_EVENT, {
 			source: "async",
-			noticeText: "worker needs attention",
 			event: { type: "needs_attention", runId: "run-1" },
 		});
 		authoritativeRuns = [{ id: "run-1", agent: "worker", needsAttention: true }];
@@ -260,88 +433,42 @@ describe("Herdr status bridge", () => {
 
 		intervals.fireAll();
 		await bridge.flush();
-		assert.deepEqual(blockedEvents, [
-			{ active: true, label: "worker needs attention" },
-			{ active: false },
-		]);
+		assert.ok(commands.at(-1)?.includes("summary=⏳ 1 subagent (worker)"));
 
-		// A new explicit control event is a new attention transition and may
-		// raise the overlay again even if the tracker flag never dropped.
+		// A new explicit control event is a new attention transition even if
+		// the tracker flag never dropped.
 		events.emit(SUBAGENT_CONTROL_EVENT, {
 			source: "async",
-			noticeText: "worker still needs attention",
 			event: { type: "needs_attention", runId: "run-1" },
 		});
-		assert.deepEqual(blockedEvents.at(-1), {
-			active: true,
-			label: "worker still needs attention",
-		});
+		await bridge.flush();
+		assert.ok(commands.at(-1)?.includes("summary=⏳ 1 subagent (worker) ⚠"));
 
 		bridge.dispose();
 	});
 
-	it("releases blocked state when the affected run completes", () => {
+	it("keeps the attention mark while any run still needs attention", async () => {
 		const events = new FakeEvents();
-		const blockedEvents: unknown[] = [];
-		events.on("herdr:blocked", (payload) => blockedEvents.push(payload));
+		const commands: string[][] = [];
 		const bridge = registerHerdrStatusBridge({
 			events,
 			env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
-			runHerdr: () => {},
-			refreshMs: 0,
-		});
-		bridge.sessionStarted({ hasUI: true, runs: [] });
-
-		events.emit(SUBAGENT_ASYNC_STARTED_EVENT, { id: "run-1", agent: "worker" });
-		events.emit(SUBAGENT_CONTROL_EVENT, {
-			source: "async",
-			event: { type: "needs_attention", runId: "run-1", message: "stuck" },
-		});
-		events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, { runId: "run-1" });
-
-		assert.deepEqual(blockedEvents, [
-			{ active: true, label: "stuck" },
-			{ active: false },
-		]);
-
-		bridge.dispose();
-	});
-
-	it("keeps one accurate blocked overlay while multiple runs need attention", () => {
-		const events = new FakeEvents();
-		const blockedEvents: unknown[] = [];
-		events.on("herdr:blocked", (payload) => blockedEvents.push(payload));
-		const bridge = registerHerdrStatusBridge({
-			events,
-			env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
-			runHerdr: () => {},
+			runHerdr: (args) => commands.push([...args]),
 			refreshMs: 0,
 		});
 		bridge.sessionStarted({ hasUI: true, runs: [] });
 		events.emit(SUBAGENT_ASYNC_STARTED_EVENT, { id: "run-1", agent: "worker" });
 		events.emit(SUBAGENT_ASYNC_STARTED_EVENT, { id: "run-2", agent: "reviewer" });
+		events.emit(SUBAGENT_ASYNC_STARTED_EVENT, { id: "run-3", agent: "scout" });
 
-		events.emit(SUBAGENT_CONTROL_EVENT, {
-			source: "async",
-			noticeText: "worker needs attention",
-			event: { type: "needs_attention", runId: "run-1" },
-		});
-		events.emit(SUBAGENT_CONTROL_EVENT, {
-			source: "async",
-			noticeText: "reviewer needs attention",
-			event: { type: "needs_attention", runId: "run-2" },
-		});
+		events.emit(SUBAGENT_CONTROL_EVENT, { source: "async", event: { type: "needs_attention", runId: "run-1" } });
+		events.emit(SUBAGENT_CONTROL_EVENT, { source: "async", event: { type: "needs_attention", runId: "run-2" } });
 		events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, { runId: "run-2" });
+		await bridge.flush();
+		assert.ok(commands.at(-1)?.includes("summary=⏳ 2 subagents (worker, scout) ⚠"));
 		events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, { runId: "run-1" });
-
-		assert.deepEqual(blockedEvents, [
-			{ active: true, label: "worker needs attention" },
-			{ active: false },
-			{ active: true, label: "reviewer needs attention" },
-			{ active: false },
-			{ active: true, label: "worker needs attention" },
-			{ active: false },
-		]);
+		await bridge.flush();
+		assert.ok(commands.at(-1)?.includes("summary=⏳ 1 subagent (scout)"));
 
 		bridge.dispose();
 	});
@@ -350,9 +477,7 @@ describe("Herdr status bridge", () => {
 		const events = new FakeEvents();
 		const commands: string[][] = [];
 		const busyEvents: unknown[] = [];
-		const blockedEvents: unknown[] = [];
 		events.on("herdr:busy", (payload) => busyEvents.push(payload));
-		events.on("herdr:blocked", (payload) => blockedEvents.push(payload));
 		const bridge = registerHerdrStatusBridge({
 			events,
 			env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
@@ -366,27 +491,155 @@ describe("Herdr status bridge", () => {
 				id: "run-restored",
 				agents: ["worker", "reviewer"],
 				needsAttention: true,
-				attentionLabel: "reviewer needs attention",
 			}],
 		});
 		await bridge.flush();
 
 		assert.deepEqual(busyEvents, [{
 			active: true,
-			label: "⏳ 1 subagent (worker, reviewer)",
+			label: "⏳ 2 subagents (worker, reviewer)",
 		}]);
-		assert.deepEqual(blockedEvents, [{
-			active: true,
-			label: "reviewer needs attention",
-		}]);
-		assert.ok(commands[0]?.includes("summary=⏳ 1 subagent (worker, reviewer)"));
+		assert.ok(commands[0]?.includes("summary=⏳ 2 subagents (worker, reviewer) ⚠"));
+		assert.ok(commands[0]?.includes("title-suffix=⏳2⚠"));
 
 		bridge.dispose();
 		await bridge.flush();
 
 		assert.deepEqual(busyEvents.at(-1), { active: false });
-		assert.deepEqual(blockedEvents.at(-1), { active: false });
 		assert.ok(commands.at(-1)?.includes("--clear-state-labels"));
+	});
+
+	it("reports project pane counts and compact title suffixes", async () => {
+		const events = new FakeEvents();
+		const commands: string[][] = [];
+		let paneCount = 1;
+		const bridge = registerHerdrStatusBridge({
+			events,
+			env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
+			getProjectPaneCount: () => paneCount,
+			runHerdr: (args) => commands.push([...args]),
+			refreshMs: 0,
+		});
+		bridge.sessionStarted({ hasUI: true, runs: [] });
+
+		events.emit(SUBAGENT_ASYNC_STARTED_EVENT, { id: "run-1", agent: "worker" });
+		await bridge.flush();
+		events.emit(SUBAGENT_ASYNC_STARTED_EVENT, { id: "run-2", agent: "reviewer" });
+		await bridge.flush();
+		events.emit(SUBAGENT_CONTROL_EVENT, {
+			source: "async",
+			noticeText: "worker needs attention",
+			event: { type: "needs_attention", runId: "run-1" },
+		});
+		await bridge.flush();
+		paneCount = 0;
+		events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, { runId: "run-1" });
+		events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, { runId: "run-2" });
+		await bridge.flush();
+
+		assert.ok(commands[0]?.includes("summary=⏳ 1 subagent (worker) · 1 pane"));
+		assert.ok(commands[0]?.includes("title-suffix=⏳1"));
+		assert.ok(commands[1]?.includes("summary=⏳ 2 subagents (worker, reviewer) · 1 pane"));
+		assert.ok(commands[1]?.includes("title-suffix=⏳2"));
+		assert.ok(commands[2]?.includes("title-suffix=⏳2⚠"));
+		assert.ok(commands.at(-1)?.includes("--clear-token"));
+		assert.ok(commands.at(-1)?.includes("title-suffix"));
+
+		bridge.dispose();
+	});
+
+	it("publishes bounded workflow labels without leaking raw prompts and restores the previous overlapping task", async () => {
+		const events = new FakeEvents();
+		const commands: string[][] = [];
+		const bridge = registerHerdrStatusBridge({
+			events,
+			env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
+			runHerdr: (args) => commands.push([...args]),
+			refreshMs: 0,
+		});
+		bridge.sessionStarted({ hasUI: true, runs: [] });
+
+		events.emit(SUBAGENT_ASYNC_STARTED_EVENT, {
+			id: "run-1",
+			agent: "worker",
+			goal: "raw secret prompt",
+			workflowGraph: {
+				currentNodeId: "build",
+				nodes: [{ id: "build", status: "running", label: "Build auth\nflow\u001b[31m" }],
+			},
+		});
+		await bridge.flush();
+		events.emit(SUBAGENT_ASYNC_STARTED_EVENT, {
+			id: "run-2",
+			agent: "reviewer",
+			task: "another raw prompt",
+			workflowGraph: {
+				nodes: [{ id: "review", status: "pending", label: `Review ${"x".repeat(120)}` }],
+			},
+		});
+		await bridge.flush();
+		events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, { runId: "run-2" });
+		await bridge.flush();
+		events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, { runId: "run-1" });
+		await bridge.flush();
+
+		assert.ok(commands[0]?.includes("summary=⏳ 1 subagent (worker) · Build auth flow"));
+		assert.ok(commands[0]?.includes("title-suffix=⏳1"));
+		assert.ok(commands[1]?.some((argument) => argument.startsWith("summary=⏳ 2 subagents") && argument.length < 180));
+		assert.ok(commands[1]?.some((argument) => argument === "title-suffix=⏳2"));
+		assert.ok(commands[2]?.includes("title-suffix=⏳1"));
+		assert.ok(commands[3]?.includes("--clear-state-labels"));
+		assert.doesNotMatch(commands.flat().join("\n"), /raw secret prompt|another raw prompt/);
+
+		bridge.dispose();
+	});
+
+	it("omits refreshed task labels when sanitization removes all content", async () => {
+		const events = new FakeEvents();
+		const commands: string[][] = [];
+		const bridge = registerHerdrStatusBridge({
+			events,
+			env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
+			runHerdr: (args) => commands.push([...args]),
+			refreshMs: 0,
+		});
+
+		bridge.sessionStarted({ hasUI: true, runs: [{ id: "run-1", agent: "worker", taskLabel: "\u001b[31m" }] });
+		await bridge.flush();
+
+		assert.ok(commands[0]?.includes("summary=⏳ 1 subagent (worker)"));
+		assert.ok(commands[0]?.includes("title-suffix=⏳1"));
+		assert.doesNotMatch(commands.flat().join("\n"), /\u001b\[31m/);
+
+		bridge.dispose();
+	});
+
+	it("clears a completed step label when the authoritative active step is unlabeled", async () => {
+		const events = new FakeEvents();
+		const commands: string[][] = [];
+		const intervals = new FakeIntervals();
+		let authoritativeRuns: HerdrStatusRun[] = [{ id: "run-1", agent: "worker", taskLabel: "Build auth" }];
+		const bridge = registerHerdrStatusBridge({
+			events,
+			env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
+			getRuns: () => authoritativeRuns,
+			runHerdr: (args) => commands.push([...args]),
+			refreshMs: 45_000,
+			timers: intervals.timers,
+		});
+		bridge.sessionStarted({ hasUI: true, runs: authoritativeRuns });
+		await bridge.flush();
+
+		authoritativeRuns = [{ id: "run-1", agent: "worker" }];
+		intervals.fireAll();
+		await bridge.flush();
+
+		assert.ok(commands[0]?.includes("title-suffix=⏳1"));
+		assert.ok(commands[1]?.includes("summary=⏳ 1 subagent (worker)"));
+		assert.ok(commands[1]?.includes("title-suffix=⏳1"));
+		assert.doesNotMatch(commands[1]?.join("\n") ?? "", /Build auth/);
+
+		bridge.dispose();
 	});
 
 	it("refreshes metadata only while runs are active", async () => {
@@ -494,10 +747,15 @@ describe("Herdr status bridge", () => {
 		const events = new FakeEvents();
 		const commands: string[][] = [];
 		const busyEvents: unknown[] = [];
+		let getRunsCalls = 0;
 		events.on("herdr:busy", (payload) => busyEvents.push(payload));
 		const bridge = registerHerdrStatusBridge({
 			events,
 			env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
+			getRuns: () => {
+				getRunsCalls += 1;
+				return [{ id: "run-authoritative", agent: "worker" }];
+			},
 			runHerdr: (args) => commands.push([...args]),
 			refreshMs: 0,
 		});
@@ -510,10 +768,12 @@ describe("Herdr status bridge", () => {
 
 		// A headless parent (print/json mode, or a test harness) must never publish.
 		bridge.sessionStarted({ hasUI: false, runs: [{ id: "run-headless", agent: "worker" }] });
+		bridge.syncRuns();
 		events.emit(SUBAGENT_ASYNC_STARTED_EVENT, { id: "run-1", agent: "worker" });
 		await bridge.flush();
 		assert.deepEqual(commands, []);
 		assert.deepEqual(busyEvents, []);
+		assert.equal(getRunsCalls, 0);
 
 		// Only the root interactive session owns the pane.
 		bridge.sessionStarted({ hasUI: true, runs: [] });
@@ -529,19 +789,26 @@ describe("Herdr status bridge", () => {
 	it("stays inert outside a Herdr pane", async () => {
 		const events = new FakeEvents();
 		const commands: string[][] = [];
+		let getRunsCalls = 0;
 		const bridge = registerHerdrStatusBridge({
 			events,
 			env: {},
+			getRuns: () => {
+				getRunsCalls += 1;
+				return [{ id: "run-2", agent: "reviewer" }];
+			},
 			runHerdr: (args) => commands.push([...args]),
 			refreshMs: 0,
 		});
 
 		bridge.sessionStarted({ hasUI: true, runs: [{ id: "run-2", agent: "reviewer" }] });
+		bridge.syncRuns();
 		events.emit(SUBAGENT_ASYNC_STARTED_EVENT, { id: "run-1", agent: "worker" });
 		bridge.agentStarted();
 		bridge.dispose();
 		await bridge.flush();
 
 		assert.deepEqual(commands, []);
+		assert.equal(getRunsCalls, 0);
 	});
 });

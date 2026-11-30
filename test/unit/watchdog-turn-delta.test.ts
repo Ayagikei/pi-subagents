@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { formatWatchdogReviewMessage, formatWatchdogTurnDelta } from "../../src/watchdog/turn-delta.ts";
+import { formatWatchdogOrchestrationActivity, formatWatchdogReviewMessage, formatWatchdogSupervisorReplies, formatWatchdogTurnDelta } from "../../src/watchdog/turn-delta.ts";
 import { SUBAGENT_WATCHDOG_WARNING_TYPE } from "../../src/watchdog/types.ts";
 
 describe("watchdog turn delta formatter", () => {
@@ -126,5 +126,72 @@ describe("watchdog turn delta formatter", () => {
 
 		assert.match(delta, /Assistant stop: stop/);
 		assert.match(delta, /Final assistant stop: stop without tool call/);
+	});
+
+	it("distinguishes a validated structured terminal from an ordinary empty terminal", () => {
+		const messages = [{ role: "assistant", content: [], stopReason: "stop" }];
+		const ordinary = formatWatchdogTurnDelta({ messages, finalAssistantStop: true });
+		const structured = formatWatchdogTurnDelta({ messages, finalAssistantStop: true, structuredTerminal: true });
+
+		assert.match(ordinary, /Assistant: \(no text\)/);
+		assert.match(ordinary, /stop without tool call/);
+		assert.doesNotMatch(structured, /\(no text\)|stop without tool call/);
+		assert.match(structured, /validated structured output is the terminal response; no prose is required/);
+		assert.match(structured, /validated structured output completed the response/);
+	});
+
+	it("keeps independent tool evidence visible at a structured terminal", () => {
+		const delta = formatWatchdogTurnDelta({
+			structuredTerminal: true,
+			messages: [
+				{ role: "toolResult", toolName: "bash", isError: true, content: "tests failed" },
+				{ role: "assistant", content: [], stopReason: "stop" },
+			],
+		});
+
+		assert.match(delta, /Tool result: bash\nError: tool reported an error\nOutput:\ntests failed/);
+		assert.match(delta, /validated structured output is the terminal response/);
+	});
+
+	it("counts subagent workflow launches in every workflow form as orchestration activity", () => {
+		const calls = [{ workflow: true }, { workflow: "./ci/sweep.js" }, { workflow: "review" }, { workflowScript: "return 1" }]
+			.map((args, index) => ({ type: "toolCall", id: `call-${index}`, name: "subagent", arguments: args }));
+		const activity = formatWatchdogOrchestrationActivity({
+			type: "turn_end",
+			message: { content: calls },
+			toolResults: calls.map((call) => ({ role: "toolResult", toolCallId: call.id, toolName: "subagent", content: [{ type: "text", text: `launched ${call.id}` }] })),
+		});
+		for (const id of ["call-0", "call-1", "call-2"]) assert.match(activity, new RegExp(`launched ${id}`));
+		assert.doesNotMatch(activity, /launched call-3/);
+	});
+
+	it("counts launches and actions whose fields arrive inside args as orchestration activity", () => {
+		const calls = [{ args: { agent: "probe", task: "Inspect" } }, { args: { action: "status" } }, { args: { workflow: "parallel", args: { tasks: [] } } }]
+			.map((args, index) => ({ type: "toolCall", id: `call-${index}`, name: "subagent", arguments: args }));
+		const activity = formatWatchdogOrchestrationActivity({
+			type: "turn_end",
+			message: { content: calls },
+			toolResults: calls.map((call) => ({ role: "toolResult", toolCallId: call.id, toolName: "subagent", content: [{ type: "text", text: `launched ${call.id}` }] })),
+		});
+		for (const id of ["call-0", "call-1", "call-2"]) assert.match(activity, new RegExp(`launched ${id}`));
+	});
+
+	it("keeps only answered contact_supervisor decision and interview requests as supervisor replies", () => {
+		const calls = [
+			{ id: "decision", reason: "need_decision" },
+			{ id: "interview", reason: "interview_request" },
+			{ id: "progress", reason: "progress_update" },
+			{ id: "failed", reason: "need_decision" },
+			{ id: "unpaired", reason: "need_decision" },
+		].map(({ id, reason }) => ({ type: "toolCall", id, name: "contact_supervisor", arguments: { reason, message: `ask ${id}` } }));
+		const result = (id: string, extra: Record<string, unknown> = {}) => ({ role: "toolResult", toolCallId: id, toolName: "contact_supervisor", content: [{ type: "text", text: `reply ${id}` }], ...extra });
+		const replies = formatWatchdogSupervisorReplies({
+			type: "turn_end",
+			message: { content: calls },
+			toolResults: [result("decision"), result("interview"), result("progress"), result("failed", { isError: true }), result("other-id")],
+		});
+		assert.equal(replies.length, 2);
+		assert.match(replies[0]!, /^Tool call: contact_supervisor[\s\S]*ask decision[\s\S]*Tool result: contact_supervisor\nResult:\nreply decision$/);
+		assert.match(replies[1]!, /reply interview$/);
 	});
 });

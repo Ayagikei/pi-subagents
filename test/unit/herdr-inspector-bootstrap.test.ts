@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { handleHerdrInspectorAction } from "../../src/inspectors/herdr/actions.ts";
+import { handleInspectorAction } from "../../src/inspectors/actions.ts";
+import { createHerdrInspectorPlugin } from "../../src/inspectors/herdr/plugin.ts";
 import type { HerdrClient } from "../../src/inspectors/herdr/client.ts";
 import type { AsyncStatus } from "../../src/shared/types.ts";
 
@@ -38,32 +38,55 @@ describe("Herdr inspector bootstrap", () => {
 					return { ok: true, data: {} as T };
 				},
 			};
-			const opened = await handleHerdrInspectorAction("inspector.open", { id: "run-123" }, {
+			const opened = await handleInspectorAction("inspector.open", { id: "run-123" }, {
 				cwd: root,
 				asyncDirRoot: root,
 				resultsDir: path.join(root, "results"),
-				client,
+				plugins: [createHerdrInspectorPlugin({ client })],
+				env: { HERDR_ENV: "1", HERDR_PANE_ID: "test-pane" },
 			});
 			assert.equal(opened.isError, undefined);
 			const command = calls.find((args) => args[0] === "pane" && args[1] === "run")?.[3] ?? "";
+			const expectedRunner = fileURLToPath(new URL("../../inspector-runner.mjs", import.meta.url));
 			assert.equal(command.startsWith("& "), process.platform === "win32");
 			assert.doesNotMatch(command, /--experimental-strip-types/);
-			assert.match(command, /inspector-runner\.mjs/);
+			assert.ok(command.includes(expectedRunner), `expected packaged runner path in command: ${command}`);
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}
 	});
 
-	it("starts the packaged bootstrap with ordinary Node", () => {
-		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-herdr-bootstrap-run-"));
+	it("uses PATH node when Pi is a standalone executable", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-herdr-bootstrap-standalone-"));
+		const originalExecPath = process.execPath;
 		try {
-			const { asyncDir, status } = writeCompletedRun(root);
-			const bootstrap = fileURLToPath(new URL("../../inspector-runner.mjs", import.meta.url));
-			const launched = spawnSync(process.execPath, [bootstrap, "--async-dir", asyncDir, "--run-id", status.runId], { encoding: "utf-8" });
-			assert.equal(launched.status, 0, launched.stderr);
-			assert.match(launched.stdout, /pi-subagents inspector for run-123/);
+			writeCompletedRun(root);
+			process.execPath = path.join(root, process.platform === "win32" ? "pi.exe" : "pi");
+			const calls: string[][] = [];
+			const client: HerdrClient = {
+				run: async <T>(args: string[]) => {
+					calls.push(args);
+					if (args[0] === "--version") return { ok: true, data: "herdr 0.7.5" as T };
+					if (args[0] === "pane" && args[1] === "split") return { ok: true, data: { pane: { pane_id: "w1:p9" } } as T };
+					return { ok: true, data: {} as T };
+				},
+			};
+			const opened = await handleInspectorAction("inspector.open", { id: "run-123" }, {
+				cwd: root,
+				asyncDirRoot: root,
+				resultsDir: path.join(root, "results"),
+				plugins: [createHerdrInspectorPlugin({ client })],
+				env: { HERDR_ENV: "1", HERDR_PANE_ID: "test-pane" },
+			});
+			assert.equal(opened.isError, undefined);
+			const command = calls.find((args) => args[0] === "pane" && args[1] === "run")?.[3] ?? "";
+			assert.equal(command.startsWith("& "), process.platform === "win32");
+			assert.match(command, process.platform === "win32" ? /^& "node\.exe" / : /^node /);
+			assert.doesNotMatch(command, /(?:^|[\\/])pi(?:\.exe)?'/);
 		} finally {
+			process.execPath = originalExecPath;
 			fs.rmSync(root, { recursive: true, force: true });
 		}
 	});
+
 });

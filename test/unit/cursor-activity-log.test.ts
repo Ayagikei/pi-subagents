@@ -15,7 +15,9 @@ import {
 	resolveChildCursorActivityLogPath,
 	type CursorActivityRecord,
 } from "../../src/runs/shared/cursor-activity-log.ts";
-import { buildPiArgs } from "../../src/runs/shared/pi-args.ts";
+import { runSync } from "../../src/runs/foreground/execution.ts";
+import { makeAgentConfigs } from "../support/helpers.ts";
+import type { ChildSessionFactory } from "../../src/runs/shared/child-session.ts";
 
 const tempRoots: string[] = [];
 
@@ -58,17 +60,32 @@ describe("cursor activity sidecar", () => {
 		);
 	});
 
-	it("buildPiArgs forwards PI_CURSOR_ACTIVITY_LOG", () => {
-		const logPath = path.join(tempDir(), "cursor-activity.jsonl");
-		const { env } = buildPiArgs({
-			baseArgs: ["-p"],
-			task: "hello",
-			sessionEnabled: false,
-			inheritProjectContext: false,
-			inheritSkills: false,
-			cursorActivityLogPath: logPath,
-		});
-		assert.equal(env[CURSOR_ACTIVITY_LOG_ENV], logPath);
+	it("isolates two concurrent foreground memory sessions and releases both bindings", async () => {
+		const dir = tempDir();
+		const logs = new Map<string, string>();
+		const both = Promise.withResolvers<void>();
+		const bindings = () => (globalThis as any)[Symbol.for("pi-cursor-sdk.activity-log-bindings.v1")] as Map<string, {path: string}>;
+		const run = (id: string) => {
+			const factory: ChildSessionFactory = { async create() { return {
+				sessionId: id, modelId: "mock/test-model", messages: [], subscribe() { return () => {}; },
+				async prompt() {
+					logs.set(id, bindings().get(id)!.path);
+					if (logs.size === 2) both.resolve();
+					await both.promise;
+					const file = bindings().get(id)!.path;
+					fs.mkdirSync(path.dirname(file), { recursive: true });
+					fs.appendFileSync(file, id + "\n");
+				}, async steer() {}, async followUp() {}, async abort() {}, async dispose() {},
+			}; }, async dispose() {}, async disposeForParent() {} };
+			return runSync(dir, makeAgentConfigs(["worker"]), "worker", "read", { runId: id, artifactsDir: dir, childSessionFactory: factory });
+		};
+		await Promise.all([run("cursor-a"), run("cursor-b")]);
+		assert.equal(logs.size, 2);
+		assert.notEqual(logs.get("cursor-a"), logs.get("cursor-b"));
+		for (const [id, file] of logs) {
+			assert.equal(fs.readFileSync(file, "utf8"), id + "\n");
+			assert.equal(bindings().has(id), false);
+		}
 	});
 
 	it("counts each Cursor tool once in toolCount without charging the pi tool budget", () => {

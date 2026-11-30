@@ -2,7 +2,6 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getProjectSubagentsDir } from "../shared/artifacts.ts";
 import { writePrivateAtomicJson } from "../shared/atomic-json.ts";
 import { getAgentDir } from "../shared/utils.ts";
 import {
@@ -76,11 +75,6 @@ function positiveTokenCount(value: unknown, label: string): number {
 function nonNegativeTokenCount(value: unknown, label: string): number {
 	if (!Number.isSafeInteger(value) || (value as number) < 0) throw new Error(`${label} must be a non-negative integer`);
 	return value as number;
-}
-
-function parseStoredGoal(value: unknown, label: string): { goal?: MissionGoal; legacyObjective?: string } {
-	if (typeof value === "string") return { legacyObjective: requiredString(value, label).trim() };
-	return { goal: parseGoal(value, label) };
 }
 
 function parseGoal(value: unknown, label: string): MissionGoal {
@@ -169,6 +163,7 @@ function parseWorkflowChild(value: unknown, label: string): MissionWorkflowChild
 		...(optionalString(input.phase, `${label}.phase`) ? { phase: input.phase as string } : {}),
 		...(input.completedAt !== undefined ? { completedAt: timestamp(input.completedAt, `${label}.completedAt`) } : {}),
 		...(optionalString(input.sessionPath, `${label}.sessionPath`) ? { sessionPath: input.sessionPath as string } : {}),
+		...(optionalString(input.acceptanceStatus, `${label}.acceptanceStatus`) ? { acceptanceStatus: input.acceptanceStatus as string } : {}),
 		...(heartbeat ? { heartbeat: {
 			updatedAt: timestamp(heartbeat.updatedAt, `${label}.heartbeat.updatedAt`),
 			...(optionalString(heartbeat.status, `${label}.heartbeat.status`) ? { status: heartbeat.status as string } : {}),
@@ -224,18 +219,18 @@ export function parseMissionRecord(value: unknown, source = "mission record"): M
 	const decisions = input.decisions as unknown[];
 	const artifacts = input.artifacts as unknown[];
 	const receipts = (input.receipts ?? []) as unknown[];
-	const parsedGoal = input.goal !== undefined ? parseStoredGoal(input.goal, `${source}.goal`) : {};
+	const goal = input.goal !== undefined ? parseGoal(input.goal, `${source}.goal`) : undefined;
 	const budget = input.budget !== undefined ? parseBudget(input.budget, `${source}.budget`) : undefined;
 	const usage = input.usage !== undefined ? parseUsage(input.usage, `${source}.usage`) : undefined;
-	const objective = optionalString(input.objective, `${source}.objective`)?.trim() ?? parsedGoal.legacyObjective;
+	const objective = optionalString(input.objective, `${source}.objective`)?.trim();
 	if (!objective) throw new Error(`${source}.objective must be a non-empty string`);
-	if (parsedGoal.goal && !budget) throw new Error(`${source}.budget is required for a goal mission`);
+	if (goal && !budget) throw new Error(`${source}.budget is required for a goal mission`);
 	return {
 		schemaVersion: 1,
 		id: validateMissionId(input.id, `${source}.id`),
 		title: requiredString(input.title, `${source}.title`),
 		objective,
-		...(parsedGoal.goal ? { goal: parsedGoal.goal } : {}),
+		...(goal ? { goal } : {}),
 		...(budget ? { budget } : {}),
 		...(usage ? { usage } : {}),
 		status: missionStatus(input.status, `${source}.status`),
@@ -257,6 +252,11 @@ export function parseMissionRecord(value: unknown, source = "mission record"): M
 function expandConfiguredPath(value: string, projectRoot: string): string {
 	const expanded = value.startsWith("~/") ? path.join(os.homedir(), value.slice(2)) : value;
 	return path.isAbsolute(expanded) ? path.normalize(expanded) : path.resolve(projectRoot, expanded);
+}
+
+function projectMissionDirectory(agentDir: string, projectRoot: string): string {
+	const projectKey = createHash("sha256").update(projectRoot).digest("hex");
+	return path.join(agentDir, "missions", "projects", projectKey);
 }
 
 export function validateMissionStoreConfig(value: unknown, label = "config.missions"): MissionStoreConfig | undefined {
@@ -283,18 +283,39 @@ export function validateMissionStoreConfig(value: unknown, label = "config.missi
 	};
 }
 
+// Resolve the existing prefix and keep the missing components in the store key.
+function canonicalProjectRoot(root: string): string {
+	const missing: string[] = [];
+	let current = root;
+	for (;;) {
+		try {
+			return path.join(fs.realpathSync.native(current), ...missing.reverse());
+		} catch (error) {
+			// Only a missing component walks upward; EACCES, ELOOP and the rest must surface.
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			const parent = path.dirname(current);
+			if (parent === current) return root;
+			missing.push(path.basename(current));
+			current = parent;
+		}
+	}
+}
+
 export function resolveMissionStoreLocation(input: {
 	projectRoot: string;
 	config?: MissionStoreConfig;
 	agentDir?: string;
 }): MissionStoreLocation {
-	const projectRoot = path.resolve(input.projectRoot);
-	const missionDir = input.config?.directory
-		? expandConfiguredPath(input.config.directory, projectRoot)
-		: path.join(getProjectSubagentsDir(projectRoot), "missions");
+	const givenRoot = path.resolve(input.projectRoot);
+	const configuredDir = input.config?.directory;
+	// The default store is keyed by a hash of the root, so two paths to one directory
+	// must hash the same. Configured paths keep expanding against the root as given.
+	const projectRoot = configuredDir ? givenRoot : canonicalProjectRoot(givenRoot);
+	const agentDir = input.agentDir ?? getAgentDir();
+	const missionDir = configuredDir ? expandConfiguredPath(configuredDir, givenRoot) : projectMissionDirectory(agentDir, projectRoot);
 	const globalIndexDir = input.config?.globalIndexDir
-		? expandConfiguredPath(input.config.globalIndexDir, projectRoot)
-		: path.join(input.agentDir ?? getAgentDir(), "missions", "index");
+		? expandConfiguredPath(input.config.globalIndexDir, givenRoot)
+		: path.join(agentDir, "missions", "index");
 	return {
 		projectRoot,
 		missionDir,
@@ -396,11 +417,11 @@ export class MissionNotFoundError extends Error {
 	readonly missionId: string;
 	readonly missionDir: string;
 
-	constructor(missionId: string, missionDir: string) {
-		super(`Mission '${missionId}' was not found in ${missionDir}`);
+	constructor(missionId: string, location: MissionStoreLocation) {
+		super(`Mission '${missionId}' was not found in mission directory '${location.missionDir}' for project root '${location.projectRoot}'. If it was created in another worktree, run the request from that worktree.`);
 		this.name = "MissionNotFoundError";
 		this.missionId = missionId;
-		this.missionDir = missionDir;
+		this.missionDir = location.missionDir;
 	}
 }
 
@@ -410,7 +431,7 @@ export function readMission(location: MissionStoreLocation, missionId: string): 
 	try {
 		raw = fs.readFileSync(filePath, "utf-8");
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new MissionNotFoundError(missionId, location.missionDir);
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new MissionNotFoundError(missionId, location);
 		throw error;
 	}
 	try {
@@ -562,7 +583,16 @@ export function listGlobalMissions(globalIndexDir: string): GlobalMissionListRes
 			try {
 				const record = parseMissionRecord(JSON.parse(fs.readFileSync(entry.recordPath, "utf-8")), entry.recordPath);
 				if (record.id !== entry.missionId) throw new Error(`record id '${record.id}' does not match index id '${entry.missionId}'`);
-				entries.push({ ...entry, stale: false });
+				const projection: MissionIndexEntry = {
+					...entry,
+					title: record.title,
+					status: record.status,
+					updatedAt: record.updatedAt,
+				};
+				delete projection.lastRunId;
+				const lastRunId = record.runs.at(-1)?.runId;
+				if (lastRunId) projection.lastRunId = lastRunId;
+				entries.push({ ...projection, stale: false });
 			} catch (error) {
 				if ((error as NodeJS.ErrnoException).code === "ENOENT") {
 					try {

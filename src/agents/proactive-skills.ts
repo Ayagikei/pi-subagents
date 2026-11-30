@@ -1,7 +1,6 @@
 import type { AgentConfig, ChainConfig, ChainStepConfig } from "./agents.ts";
 import type { ProactiveSkillSubagentsConfig } from "../shared/types.ts";
 
-const SUBAGENT_ORCHESTRATION_SKILL = "pi-subagents";
 const DEFAULT_MIN_REFERENCES = 2;
 const DEFAULT_MAX_RECOMMENDATIONS = 3;
 const DEFAULT_PREFERRED_AGENT = "reviewer";
@@ -27,6 +26,7 @@ export interface ProactiveSkillSubagentRecommendation {
 export interface AvailableSkill {
 	name: string;
 	description?: string;
+	disableModelInvocation?: boolean;
 }
 
 function positiveInteger(value: unknown): number | undefined {
@@ -99,7 +99,6 @@ function chooseRecommendationAgent(agents: AgentConfig[], preferredAgent: string
 }
 
 function addSource(counts: Map<string, Set<string>>, skill: string, source: string): void {
-	if (skill === SUBAGENT_ORCHESTRATION_SKILL) return;
 	const sources = counts.get(skill) ?? new Set<string>();
 	sources.add(source);
 	counts.set(skill, sources);
@@ -140,7 +139,9 @@ export function recommendProactiveSkillSubagents(input: {
 	}
 
 	return [...counts.entries()]
-		.filter(([skill, sources]) => sources.size >= config.minReferences && (!availableByName || availableByName.has(skill)))
+		// Hidden skills (disable-model-invocation: true) are user-only and must
+		// never surface in model-facing proactive recommendations.
+		.filter(([skill, sources]) => sources.size >= config.minReferences && (!availableByName || availableByName.has(skill)) && availableByName?.get(skill)?.disableModelInvocation !== true)
 		.map(([skill, sources]) => {
 			const description = availableByName?.get(skill)?.description;
 			return {

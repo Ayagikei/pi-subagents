@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { createForkContextResolver, forkedChildRequiresThinkingOff, resolveSubagentContext } from "../../src/shared/fork-context.ts";
+import { canPreferFork, canPreferForkFromSnapshot, createForkContextResolver, resolveSubagentContext } from "../../src/shared/fork-context.ts";
 
 function writeMinimalSessionFile(filePath: string, id = "session"): void {
 	fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -27,30 +27,38 @@ describe("resolveSubagentContext", () => {
 	});
 });
 
-describe("forkedChildRequiresThinkingOff", () => {
-	it("treats missing and unresolved models conservatively", () => {
-		assert.equal(forkedChildRequiresThinkingOff(undefined), true);
-		assert.equal(forkedChildRequiresThinkingOff("unknown/model", []), true);
-	});
-
-	it("classifies resolved models by provider and API instead of model names", () => {
-		const availableModels = [
-			{ provider: "anthropic", id: "renamed", fullId: "anthropic/renamed", api: "custom-proxy" },
-			{ provider: "gateway", id: "gpt-shaped", fullId: "gateway/gpt-shaped", api: "anthropic-messages" },
-			{ provider: "openai", id: "claude-shaped", fullId: "openai/claude-shaped", api: "openai-responses" },
-		];
-		assert.equal(forkedChildRequiresThinkingOff("anthropic/renamed", availableModels), true);
-		assert.equal(forkedChildRequiresThinkingOff("gateway/gpt-shaped", availableModels), true);
-		assert.equal(forkedChildRequiresThinkingOff("openai/claude-shaped", availableModels), false);
-	});
-
-	it("uses the preferred provider for ambiguous bare ids", () => {
-		const availableModels = [
-			{ provider: "anthropic", id: "shared", fullId: "anthropic/shared", api: "anthropic-messages" },
-			{ provider: "openai", id: "shared", fullId: "openai/shared", api: "openai-responses" },
-		];
-		assert.equal(forkedChildRequiresThinkingOff("shared", availableModels, "anthropic"), true);
-		assert.equal(forkedChildRequiresThinkingOff("shared", availableModels, "openai"), false);
+describe("canPreferFork", () => {
+	it("requires a persisted session file and a current leaf", () => {
+		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-prefer-fork-"));
+		try {
+			const parentSessionFile = path.join(tempDir, "parent.jsonl");
+			assert.equal(canPreferFork({
+				getSessionFile: () => undefined,
+				getLeafId: () => "leaf-123",
+			}), false);
+			assert.equal(canPreferFork({
+				getSessionFile: () => parentSessionFile,
+				getLeafId: () => "leaf-123",
+			}), false);
+			writeMinimalSessionFile(parentSessionFile, "parent");
+			assert.equal(canPreferFork({
+				getSessionFile: () => parentSessionFile,
+			}), false);
+			assert.equal(canPreferFork({
+				getSessionFile: () => parentSessionFile,
+				getLeafId: () => null,
+			}), false);
+			assert.equal(canPreferFork({
+				getSessionFile: () => parentSessionFile,
+				getLeafId: () => "leaf-123",
+			}), true);
+			assert.equal(canPreferForkFromSnapshot({
+				parentSessionFile,
+				leafId: "leaf-123",
+			}), true);
+		} finally {
+			fs.rmSync(tempDir, { recursive: true, force: true });
+		}
 	});
 });
 
@@ -61,6 +69,7 @@ describe("createForkContextResolver", () => {
 			getSessionFile: () => "/tmp/parent.jsonl",
 			getLeafId: () => "leaf-123",
 		}, "fresh", {
+			runDirName: () => "child-run",
 			openSession: () => ({
 				createBranchedSession: () => {
 					calls++;
@@ -70,7 +79,6 @@ describe("createForkContextResolver", () => {
 		});
 
 		assert.equal(resolver.sessionFileForIndex(0), undefined);
-		assert.equal(resolver.thinkingOverrideForIndex(0), undefined);
 		assert.equal(calls, 0);
 	});
 
@@ -79,7 +87,7 @@ describe("createForkContextResolver", () => {
 			() => createForkContextResolver({
 				getSessionFile: () => undefined,
 				getLeafId: () => "leaf-123",
-			}, "fork", { openSession: () => ({ createBranchedSession: () => "/tmp/child.jsonl" }) }),
+			}, "fork", { runDirName: () => "child-run", openSession: () => ({ createBranchedSession: () => "/tmp/child.jsonl" }) }),
 			/Forked subagent context requires a persisted parent session\./,
 		);
 	});
@@ -89,7 +97,7 @@ describe("createForkContextResolver", () => {
 			() => createForkContextResolver({
 				getSessionFile: () => "/tmp/parent.jsonl",
 				getLeafId: () => null,
-			}, "fork", { openSession: () => ({ createBranchedSession: () => "/tmp/child.jsonl" }) }),
+			}, "fork", { runDirName: () => "child-run", openSession: () => ({ createBranchedSession: () => "/tmp/child.jsonl" }) }),
 			/Forked subagent context requires a current leaf to fork from\./,
 		);
 	});
@@ -105,6 +113,7 @@ describe("createForkContextResolver", () => {
 				getSessionFile: () => parentSessionFile,
 				getLeafId: () => "leaf-xyz",
 			}, "fork", {
+				runDirName: () => "child-run",
 				openSession: (sessionFile: string) => {
 					openedPaths.push(sessionFile);
 					return {
@@ -146,7 +155,7 @@ describe("createForkContextResolver", () => {
 				getSessionFile: () => parentSessionFile,
 				getLeafId: () => leafId,
 				getSessionDir: () => sessionDir,
-			}, "fork");
+			}, "fork", { runDirName: () => "child-run" });
 
 			const childSessionFile = resolver.sessionFileForIndex(0);
 			assert.ok(childSessionFile);
@@ -157,7 +166,52 @@ describe("createForkContextResolver", () => {
 		}
 	});
 
-	it("fails clearly for an unflushed user-only parent", () => {
+	it("nests forked sessions under a per-parent directory so pi -c never picks them", () => {
+		// Regression test: fork files used to be created as top-level siblings of
+		// the parent session. Pi's findMostRecentSession (`pi -c`) scans that
+		// directory non-recursively and picks the largest-mtime *.jsonl, so a
+		// still-running forked subagent out-writes the idle parent and the next
+		// `pi -c` resumed the subagent instead of the conversation the user left.
+		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-fork-nested-"));
+		try {
+			const sessionDir = path.join(tempDir, "sessions");
+			const parent = SessionManager.create(tempDir, sessionDir);
+			parent.appendMessage({ role: "user", content: "parent prompt" });
+			parent.appendMessage({ role: "assistant", content: "parent response" });
+			const parentSessionFile = parent.getSessionFile();
+			const leafId = parent.getLeafId();
+
+			assert.ok(parentSessionFile);
+			assert.ok(leafId);
+
+			const resolver = createForkContextResolver({
+				getSessionFile: () => parentSessionFile,
+				getLeafId: () => leafId,
+				getSessionDir: () => sessionDir,
+			}, "fork", { runDirName: () => "child-run-id" });
+
+			const childSessionFile = resolver.sessionFileForIndex(0);
+			assert.ok(childSessionFile);
+			assert.equal(fs.existsSync(childSessionFile), true);
+
+			// The fork is nested under <sessionDir>/<parentBase>/forks/<run id>/, never a
+			// top-level sibling of the parent.
+			assert.equal(
+				path.dirname(childSessionFile),
+				path.join(sessionDir, path.basename(parentSessionFile, ".jsonl"), "forks", "child-run-id"),
+			);
+			// Top-level listing — what pi -c sees — still contains only the parent.
+			const topLevel = fs.readdirSync(sessionDir).filter((f) => f.endsWith(".jsonl"));
+			assert.deepEqual(topLevel, [path.basename(parentSessionFile)]);
+			// The official parentSession header still records the tree relationship.
+			const header = JSON.parse(fs.readFileSync(childSessionFile, "utf-8").split("\n")[0]);
+			assert.equal(header.parentSession, parentSessionFile);
+		} finally {
+			fs.rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("fails clearly when the parent session file is missing", () => {
 		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-fork-user-only-"));
 		try {
 			const sessionDir = path.join(tempDir, "sessions");
@@ -168,9 +222,10 @@ describe("createForkContextResolver", () => {
 
 			assert.ok(parentSessionFile);
 			assert.ok(leafId);
-			assert.equal(fs.existsSync(parentSessionFile), false);
+			// Pi 1.2 persists a user-only parent at once, so remove the file to reach the missing-parent path.
+			fs.rmSync(parentSessionFile);
 
-			const resolver = createForkContextResolver(parent, "fork");
+			const resolver = createForkContextResolver(parent, "fork", { runDirName: () => "child-run" });
 			assert.throws(
 				() => resolver.sessionFileForIndex(0),
 				/Failed to create forked subagent session: Parent session file does not exist: .*Pi has not persisted enough history to fork yet\./,
@@ -193,6 +248,7 @@ describe("createForkContextResolver", () => {
 				getSessionFile: () => parentSessionFile,
 				getLeafId: () => "leaf-abc",
 			}, "fork", {
+				runDirName: () => "child-run",
 				openSession: () => ({
 					createBranchedSession: () => {
 						count++;
@@ -226,6 +282,7 @@ describe("createForkContextResolver", () => {
 				getSessionFile: () => parentSessionFile,
 				getLeafId: () => "leaf-abc",
 			}, "fork", {
+				runDirName: () => "child-run",
 				openSession: () => ({
 					createBranchedSession: () => {
 						calls++;
@@ -257,6 +314,7 @@ describe("createForkContextResolver", () => {
 				getSessionFile: () => parentSessionFile,
 				getLeafId: () => "leaf-abc",
 			}, "fork", {
+				runDirName: () => "child-run",
 				openSession: () => ({
 					createBranchedSession: () => childSessionFile,
 					getHeader: () => header,
@@ -275,7 +333,7 @@ describe("createForkContextResolver", () => {
 		}
 	});
 
-	it("removes signed Anthropic thinking blocks before forwarding a forked session", () => {
+	it("keeps verbatim signed Anthropic thinking blocks so the fork reuses the parent's prompt cache", () => {
 		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-fork-thinking-"));
 		try {
 			const parentSessionFile = path.join(tempDir, "parent.jsonl");
@@ -290,84 +348,69 @@ describe("createForkContextResolver", () => {
 				getSessionFile: () => parentSessionFile,
 				getLeafId: () => "assistant-1",
 			}, "fork", {
+				runDirName: () => "child-run",
 				openSession: () => ({
 					createBranchedSession: () => childSessionFile,
 				}),
 			});
 
+			const original = fs.readFileSync(childSessionFile, "utf-8");
 			assert.equal(resolver.sessionFileForIndex(0), childSessionFile);
-			assert.equal(resolver.thinkingOverrideForIndex(0), "off");
-			const entries = fs.readFileSync(childSessionFile, "utf-8").trim().split("\n").map((line) => JSON.parse(line));
-			assert.deepEqual(entries[2].message.content, [{ type: "text", text: "answer" }]);
-			assert.equal(entries[3].type, "thinking_level_change");
-			assert.equal(entries[3].thinkingLevel, "off");
-			assert.equal(entries[3].parentId, "assistant-1");
+			assert.equal(fs.readFileSync(childSessionFile, "utf-8"), original);
 		} finally {
 			fs.rmSync(tempDir, { recursive: true, force: true });
 		}
 	});
 
-	it("keeps requested thinking for forked children when the force-off predicate declines", () => {
-		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-fork-keep-thinking-"));
+	it("removes signed Anthropic thinking blocks from context-edit replacements", () => {
+		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-fork-context-edit-thinking-"));
+		try {
+			const parentSessionFile = path.join(tempDir, "parent.jsonl");
+			const childSessionFile = path.join(tempDir, "child.jsonl");
+			writeMinimalSessionFile(parentSessionFile, "parent");
+			writeSessionJsonl(childSessionFile, [
+				{ type: "session", version: 3, id: "child", timestamp: "2026-09-21T00:00:00.000Z", cwd: "/tmp", parentSession: parentSessionFile },
+				{ type: "message", id: "assistant-1", parentId: null, timestamp: "2026-09-21T00:00:01.000Z", message: { role: "assistant", provider: "anthropic", api: "anthropic-messages", model: "anthropic/claude-sonnet-4", content: [{ type: "text", text: "original" }] } },
+				{ type: "context_edit", id: "edit-1", parentId: "assistant-1", timestamp: "2026-09-21T00:00:02.000Z", targetId: "assistant-1", replacement: { content: [{ type: "thinking", thinking: "private replacement", thinkingSignature: "signed" }, { type: "text", text: "replacement" }] } },
+			]);
+			const resolver = createForkContextResolver({
+				getSessionFile: () => parentSessionFile,
+				getLeafId: () => "edit-1",
+			}, "fork", {
+				runDirName: () => "child-run",
+				openSession: () => ({ createBranchedSession: () => childSessionFile }),
+			});
+
+			assert.equal(resolver.sessionFileForIndex(0), childSessionFile);
+			const entries = fs.readFileSync(childSessionFile, "utf-8").trim().split("\n").map((line) => JSON.parse(line));
+			assert.deepEqual(entries[2].replacement.content, [{ type: "text", text: "replacement" }]);
+		} finally {
+			fs.rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("removes signed Anthropic thinking blocks from a fork that will be pruned", async () => {
+		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-fork-pruned-thinking-"));
 		try {
 			const parentSessionFile = path.join(tempDir, "parent.jsonl");
 			const childSessionFile = path.join(tempDir, "child.jsonl");
 			writeMinimalSessionFile(parentSessionFile, "parent");
 			writeSessionJsonl(childSessionFile, [
 				{ type: "session", version: 1, id: "child", timestamp: "2026-04-16T00:00:00.000Z", cwd: "/tmp", parentSession: parentSessionFile },
-				{ type: "message", id: "user-1", parentId: null, timestamp: "2026-04-16T00:00:01.000Z", message: { role: "user", content: "prompt" } },
-				{ type: "message", id: "assistant-1", parentId: "user-1", timestamp: "2026-04-16T00:00:02.000Z", message: { role: "assistant", provider: "anthropic", api: "anthropic-messages", model: "anthropic/claude-sonnet-4", content: [{ type: "thinking", thinking: "private chain", thinkingSignature: "signed" }, { type: "text", text: "answer" }] } },
-			]);
-			const requestedIndexes: number[] = [];
-			const resolver = createForkContextResolver({
-				getSessionFile: () => parentSessionFile,
-				getLeafId: () => "assistant-1",
-			}, "fork", {
-				openSession: () => ({
-					createBranchedSession: () => childSessionFile,
-				}),
-				forceThinkingOffForIndex: (index) => {
-					requestedIndexes.push(index);
-					return false;
-				},
-			});
-
-			assert.equal(resolver.sessionFileForIndex(0), childSessionFile);
-			assert.equal(resolver.thinkingOverrideForIndex(0), undefined);
-			assert.deepEqual(requestedIndexes, [0]);
-			const entries = fs.readFileSync(childSessionFile, "utf-8").trim().split("\n").map((line) => JSON.parse(line));
-			assert.deepEqual(entries[2].message.content, [{ type: "text", text: "answer" }]);
-			assert.equal(entries.length, 3);
-		} finally {
-			fs.rmSync(tempDir, { recursive: true, force: true });
-		}
-	});
-
-	it("still forces thinking off when the predicate confirms an Anthropic child", () => {
-		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-fork-confirm-off-"));
-		try {
-			const parentSessionFile = path.join(tempDir, "parent.jsonl");
-			const childSessionFile = path.join(tempDir, "child.jsonl");
-			writeMinimalSessionFile(parentSessionFile, "parent");
-			writeSessionJsonl(childSessionFile, [
-				{ type: "session", version: 1, id: "child", timestamp: "2026-04-16T00:00:00.000Z", cwd: "/tmp", parentSession: parentSessionFile },
-				{ type: "message", id: "user-1", parentId: null, timestamp: "2026-04-16T00:00:01.000Z", message: { role: "user", content: "prompt" } },
-				{ type: "message", id: "assistant-1", parentId: "user-1", timestamp: "2026-04-16T00:00:02.000Z", message: { role: "assistant", provider: "anthropic", api: "anthropic-messages", model: "anthropic/claude-sonnet-4", content: [{ type: "thinking", thinking: "private chain", thinkingSignature: "signed" }, { type: "text", text: "answer" }] } },
+				{ type: "message", id: "assistant-1", parentId: null, timestamp: "2026-04-16T00:00:02.000Z", message: { role: "assistant", provider: "anthropic", api: "anthropic-messages", model: "anthropic/claude-sonnet-4", content: [{ type: "thinking", thinking: "private chain", thinkingSignature: "signed" }, { type: "text", text: "answer" }] } },
 			]);
 			const resolver = createForkContextResolver({
 				getSessionFile: () => parentSessionFile,
 				getLeafId: () => "assistant-1",
 			}, "fork", {
-				openSession: () => ({
-					createBranchedSession: () => childSessionFile,
-				}),
-				forceThinkingOffForIndex: () => true,
+				runDirName: () => "child-run",
+				openSession: () => ({ createBranchedSession: () => childSessionFile }),
+				pruneSession: async () => {},
 			});
 
-			assert.equal(resolver.thinkingOverrideForIndex(0), "off");
+			await resolver.prepareSessionForIndex(0);
 			const entries = fs.readFileSync(childSessionFile, "utf-8").trim().split("\n").map((line) => JSON.parse(line));
-			assert.equal(entries[3].type, "thinking_level_change");
-			assert.equal(entries[3].thinkingLevel, "off");
+			assert.deepEqual(entries[1].message.content, [{ type: "text", text: "answer" }]);
 		} finally {
 			fs.rmSync(tempDir, { recursive: true, force: true });
 		}
@@ -387,13 +430,15 @@ describe("createForkContextResolver", () => {
 				getSessionFile: () => parentSessionFile,
 				getLeafId: () => "assistant-1",
 			}, "fork", {
+				runDirName: () => "child-run",
 				openSession: () => ({
 					createBranchedSession: () => childSessionFile,
 				}),
 			});
 
+			const original = fs.readFileSync(childSessionFile, "utf-8");
 			assert.equal(resolver.sessionFileForIndex(0), childSessionFile);
-			assert.equal(resolver.thinkingOverrideForIndex(0), undefined);
+			assert.equal(fs.readFileSync(childSessionFile, "utf-8"), original);
 		} finally {
 			fs.rmSync(tempDir, { recursive: true, force: true });
 		}
@@ -413,13 +458,15 @@ describe("createForkContextResolver", () => {
 				getSessionFile: () => parentSessionFile,
 				getLeafId: () => "assistant-1",
 			}, "fork", {
+				runDirName: () => "child-run",
 				openSession: () => ({
 					createBranchedSession: () => childSessionFile,
 				}),
 			});
 
+			const original = fs.readFileSync(childSessionFile, "utf-8");
 			assert.equal(resolver.sessionFileForIndex(0), childSessionFile);
-			assert.equal(resolver.thinkingOverrideForIndex(0), undefined);
+			assert.equal(fs.readFileSync(childSessionFile, "utf-8"), original);
 		} finally {
 			fs.rmSync(tempDir, { recursive: true, force: true });
 		}
@@ -440,6 +487,7 @@ describe("createForkContextResolver", () => {
 				getSessionFile: () => parentSessionFile,
 				getLeafId: () => "assistant-1",
 			}, "fork", {
+				runDirName: () => "child-run",
 				openSession: () => ({
 					createBranchedSession: () => childSessionFile,
 					getHeader: () => header,
@@ -448,12 +496,10 @@ describe("createForkContextResolver", () => {
 			});
 
 			assert.equal(resolver.sessionFileForIndex(0), childSessionFile);
-			assert.equal(resolver.thinkingOverrideForIndex(0), "off");
 			const written = fs.readFileSync(childSessionFile, "utf-8").trim().split("\n").map((line) => JSON.parse(line));
 			assert.deepEqual(written[2].message.content, [{ type: "text", text: "answer" }]);
-			assert.equal(written[3].type, "thinking_level_change");
-			assert.equal(written[3].thinkingLevel, "off");
-			assert.equal(written[3].parentId, "assistant-1");
+			assert.equal(written.length, 3);
+			assert.ok(!written.some((entry: { type: string }) => entry.type === "thinking_level_change"));
 		} finally {
 			fs.rmSync(tempDir, { recursive: true, force: true });
 		}
@@ -469,6 +515,7 @@ describe("createForkContextResolver", () => {
 				getSessionFile: () => parentSessionFile,
 				getLeafId: () => "leaf-abc",
 			}, "fork", {
+				runDirName: () => "child-run",
 				openSession: () => ({
 					createBranchedSession: () => missingChildSessionFile,
 				}),
@@ -492,6 +539,7 @@ describe("createForkContextResolver", () => {
 				getSessionFile: () => parentSessionFile,
 				getLeafId: () => "leaf-abc",
 			}, "fork", {
+				runDirName: () => "child-run",
 				openSession: () => ({
 					createBranchedSession: () => undefined,
 				}),

@@ -3,10 +3,15 @@ import {
 	SUBAGENT_ASYNC_STARTED_EVENT,
 	SUBAGENT_CONTROL_EVENT,
 } from "../shared/types.ts";
+import { previewDisplayText, sanitizeDisplayText } from "../shared/display-text.ts";
 
+export const HERDR_FOREGROUND_CONTROL_CHANGED_EVENT = "pi-subagents:herdr:foreground-control-changed";
 const DEFAULT_SOURCE = "pi-subagents:herdr";
 const DEFAULT_TTL_MS = 120_000;
 const DEFAULT_REFRESH_MS = 45_000;
+const MAX_TASK_LABEL_CHARS = 80;
+const MAX_WORKFLOW_LABEL_NODES = 128;
+const MAX_WORKFLOW_LABEL_DEPTH = 8;
 
 let metadataReportSeq = Date.now() * 1000;
 
@@ -24,8 +29,11 @@ export interface HerdrStatusRun {
 	id: string;
 	agent?: string;
 	agents?: string[];
+	/** A workflow owns busy state but is not itself a child agent. */
+	coordinator?: true;
+	/** Explicit launch/workflow label only; raw prompts never enter pane metadata. */
+	taskLabel?: string;
 	needsAttention?: boolean;
-	attentionLabel?: string;
 }
 
 export interface HerdrStatusBridgeOptions {
@@ -33,6 +41,8 @@ export interface HerdrStatusBridgeOptions {
 	env?: Record<string, string | undefined>;
 	/** Current authoritative active-run projection, used before TTL refresh. */
 	getRuns?: () => Iterable<HerdrStatusRun>;
+	/** Current project panes opened by this Pi session. Views are excluded. */
+	getProjectPaneCount?: () => number;
 	runHerdr: (args: readonly string[]) => void | Promise<void>;
 	ttlMs?: number;
 	refreshMs?: number;
@@ -50,6 +60,7 @@ export interface HerdrStatusBridge {
 	 * state. Also re-syncs runs that survived a reload/resume.
 	 */
 	sessionStarted(input: { hasUI: boolean; runs: Iterable<HerdrStatusRun> }): void;
+	syncRuns(): void;
 	agentStarted(): void;
 	flush(): Promise<void>;
 	dispose(): void;
@@ -59,12 +70,49 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function boundedTaskLabel(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const normalized = sanitizeDisplayText(value).trim();
+	if (!normalized) return undefined;
+	return previewDisplayText(normalized, MAX_TASK_LABEL_CHARS);
+}
+
+function workflowTaskLabel(data: Record<string, unknown>): string | undefined {
+	const explicit = boundedTaskLabel(data.taskLabel);
+	if (explicit) return explicit;
+	if (!isRecord(data.workflowGraph) || !Array.isArray(data.workflowGraph.nodes)) return undefined;
+	const currentNodeId = typeof data.workflowGraph.currentNodeId === "string" ? data.workflowGraph.currentNodeId : undefined;
+	const nodes: Record<string, unknown>[] = [];
+	const collect = (values: unknown[], depth: number): void => {
+		if (depth > MAX_WORKFLOW_LABEL_DEPTH || nodes.length >= MAX_WORKFLOW_LABEL_NODES) return;
+		for (const value of values) {
+			if (nodes.length >= MAX_WORKFLOW_LABEL_NODES) return;
+			if (!isRecord(value)) continue;
+			nodes.push(value);
+			if (Array.isArray(value.children)) collect(value.children, depth + 1);
+		}
+	};
+	collect(data.workflowGraph.nodes, 0);
+	const current = currentNodeId ? nodes.find((node) => node.id === currentNodeId) : undefined;
+	const active = current ?? nodes.find((node) => node.status === "running") ?? nodes.find((node) => node.status === "pending");
+	return boundedTaskLabel(active?.label);
+}
+
 function startedRun(data: unknown): HerdrStatusRun | undefined {
 	if (!isRecord(data) || typeof data.id !== "string" || !data.id) return undefined;
+	const taskLabel = workflowTaskLabel(data);
+	// The workflow coordinator itself is not a running leaf: it starts with its
+	// own `agent: "workflow"` identity, but its actual leaves each publish their
+	// own start event separately. Counting the coordinator here would double it.
+	const isWorkflowCoordinator = data.mode === "workflow";
 	return {
 		id: data.id,
-		...(typeof data.agent === "string" ? { agent: data.agent } : {}),
-		...(Array.isArray(data.agents) && data.agents.every((agent) => typeof agent === "string") ? { agents: data.agents as string[] } : {}),
+		...(isWorkflowCoordinator ? { coordinator: true as const } : {}),
+		...(!isWorkflowCoordinator && typeof data.agent === "string" ? { agent: data.agent } : {}),
+		...(isWorkflowCoordinator
+			? { agents: [] }
+			: Array.isArray(data.agents) && data.agents.every((agent) => typeof agent === "string") ? { agents: data.agents as string[] } : {}),
+		...(taskLabel ? { taskLabel } : {}),
 	};
 }
 
@@ -74,15 +122,10 @@ function completedRunId(data: unknown): string | undefined {
 	return typeof id === "string" && id.length > 0 ? id : undefined;
 }
 
-function attentionNotice(data: unknown): { runId: string; label: string } | undefined {
+function attentionRunId(data: unknown): string | undefined {
 	if (!isRecord(data) || data.source !== "async" || !isRecord(data.event)) return undefined;
 	if (data.event.type !== "needs_attention" || typeof data.event.runId !== "string" || !data.event.runId) return undefined;
-	const label = typeof data.noticeText === "string" && data.noticeText
-		? data.noticeText
-		: typeof data.event.message === "string" && data.event.message
-			? data.event.message
-			: "subagent needs attention";
-	return { runId: data.event.runId, label };
+	return data.event.runId;
 }
 
 export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): HerdrStatusBridge {
@@ -94,27 +137,45 @@ export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): He
 	const refreshMs = options.refreshMs ?? DEFAULT_REFRESH_MS;
 	const timers = options.timers ?? { setInterval, clearInterval };
 	const runs = new Map<string, HerdrStatusRun>();
-	const attentionLabels = new Map<string, string>();
+	// Child attention is addressed to the parent agent, so it only adds ⚠ to the
+	// metadata label and never raises Herdr's human-blocked state.
+	const attentionRuns = new Set<string>();
 	const acknowledgedAttention = new Set<string>();
 	const subscriptions: Array<() => void> = [];
 	let rootSession = false;
 	let published = false;
 	let busyRaised = false;
 	let busyLabel: string | undefined;
-	let blockedRaised = false;
-	let blockedLabel: string | undefined;
 	let disposed = false;
 	let pendingReport: readonly string[] | undefined;
 	let draining = false;
 	let drainPromise = Promise.resolve();
 	let refreshTimer: ReturnType<typeof setInterval> | undefined;
 
-	const label = (): string => {
-		const agents = [...new Set([...runs.values()].flatMap((run) => run.agents?.length ? run.agents : run.agent ? [run.agent] : []))];
+	const activeAgentNames = (): string[] => [...new Set([...runs.values()].flatMap((run) => run.agents?.length ? run.agents : run.agent ? [run.agent] : []))];
+	// Preserve the minimum count for ordinary runs with incomplete status;
+	// only an empty workflow coordinator contributes zero child agents.
+	const activeSubagentCount = (): number => [...runs.values()].reduce((total, run) =>
+		total + (run.coordinator && !run.agents?.length ? 0 : Math.max(1, run.agents?.length ?? (run.agent ? 1 : 0))), 0);
+	const activeTaskLabel = (): string | undefined => [...runs.values()].reverse().find((run) => run.taskLabel)?.taskLabel;
+
+	const label = (includeAttention = false): string => {
+		const agents = activeAgentNames();
+		const activeCount = activeSubagentCount();
 		const who = agents.length > 0
 			? ` (${agents.slice(0, 3).join(", ")}${agents.length > 3 ? ", …" : ""})`
 			: "";
-		return `⏳ ${runs.size} subagent${runs.size === 1 ? "" : "s"}${who}`;
+		const panes = Math.max(0, options.getProjectPaneCount?.() ?? 0);
+		const paneText = panes > 0 ? ` · ${panes} pane${panes === 1 ? "" : "s"}` : "";
+		const task = activeTaskLabel();
+		const taskText = task ? ` · ${task}` : "";
+		const attention = includeAttention && attentionRuns.size > 0 ? " ⚠" : "";
+		return `⏳ ${activeCount} subagent${activeCount === 1 ? "" : "s"}${who}${paneText}${taskText}${attention}`;
+	};
+
+	const titleSuffix = (): string | undefined => {
+		if (runs.size === 0) return undefined;
+		return `⏳${activeSubagentCount()}${attentionRuns.size > 0 ? "⚠" : ""}`;
 	};
 
 	const enqueue = (args: readonly string[]): void => {
@@ -150,11 +211,13 @@ export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): He
 				"--applies-to-source", "herdr:pi",
 				"--clear-state-labels",
 				"--clear-token", "summary",
+				"--clear-token", "title-suffix",
 				"--seq", seq,
 			]);
 			return;
 		}
-		const text = label();
+		const text = label(true);
+		const suffix = titleSuffix();
 		published = true;
 		enqueue([
 			"pane", "report-metadata", paneId,
@@ -165,6 +228,7 @@ export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): He
 			"--state-label", `done=${text}`,
 			"--state-label", `working=${text}`,
 			"--token", `summary=${text}`,
+			...(suffix ? ["--token", `title-suffix=${suffix}`] : []),
 			"--ttl-ms", String(ttlMs),
 			"--seq", seq,
 		]);
@@ -198,60 +262,39 @@ export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): He
 		}
 	};
 
-	const syncBlocked = (): void => {
-		if (!enabled || !rootSession || disposed) return;
-		const nextLabel = [...attentionLabels.values()].at(-1);
-		if (nextLabel !== undefined) {
-			if (blockedRaised && blockedLabel === nextLabel) return;
-			// Herdr's sibling overlay contract is counted. Lower before changing
-			// the active label so this bridge continues to own exactly one count.
-			if (blockedRaised) options.events.emit("herdr:blocked", { active: false });
-			blockedRaised = true;
-			blockedLabel = nextLabel;
-			options.events.emit("herdr:blocked", { active: true, label: nextLabel });
-			return;
-		}
-		if (blockedRaised) {
-			blockedRaised = false;
-			blockedLabel = undefined;
-			options.events.emit("herdr:blocked", { active: false });
-		}
-	};
-
 	const clearAttention = (): void => {
-		attentionLabels.clear();
-		syncBlocked();
+		attentionRuns.clear();
+		publish();
 	};
 
-	const raiseAttention = (runId: string, labelText: string): void => {
-		if (!rootSession || attentionLabels.has(runId)) return;
+	const raiseAttention = (runId: string): void => {
+		if (!rootSession || attentionRuns.has(runId)) return;
 		acknowledgedAttention.delete(runId);
-		attentionLabels.set(runId, labelText);
-		syncBlocked();
+		attentionRuns.add(runId);
+		publish();
 	};
 
 	const replaceRuns = (nextRuns: Iterable<HerdrStatusRun>): void => {
-		const nextAttention = new Map<string, string>();
 		const activeIds = new Set<string>();
 		runs.clear();
+		attentionRuns.clear();
 		for (const run of nextRuns) {
 			if (!run || typeof run.id !== "string" || !run.id) continue;
 			activeIds.add(run.id);
-			runs.set(run.id, { ...run });
+			const taskLabel = boundedTaskLabel(run.taskLabel);
+			const { taskLabel: _rawTaskLabel, ...sanitizedRun } = run;
+			runs.set(run.id, { ...sanitizedRun, ...(taskLabel ? { taskLabel } : {}) });
 			if (!run.needsAttention) {
 				acknowledgedAttention.delete(run.id);
 			} else if (!acknowledgedAttention.has(run.id)) {
-				nextAttention.set(run.id, run.attentionLabel || attentionLabels.get(run.id) || "subagent needs attention");
+				attentionRuns.add(run.id);
 			}
 		}
 		for (const id of acknowledgedAttention) {
 			if (!activeIds.has(id)) acknowledgedAttention.delete(id);
 		}
-		attentionLabels.clear();
-		for (const [id, labelText] of nextAttention) attentionLabels.set(id, labelText);
 		syncBusy();
 		syncRefreshTimer();
-		syncBlocked();
 		publish();
 	};
 
@@ -274,6 +317,9 @@ export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): He
 	};
 
 	if (enabled) {
+		subscribe(HERDR_FOREGROUND_CONTROL_CHANGED_EVENT, () => {
+			if (rootSession && options.getRuns) refresh();
+		});
 		subscribe(SUBAGENT_ASYNC_STARTED_EVENT, (data) => {
 			if (!rootSession) return;
 			const run = startedRun(data);
@@ -289,28 +335,32 @@ export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): He
 			const id = completedRunId(data);
 			if (!id || !runs.delete(id)) return;
 			acknowledgedAttention.delete(id);
-			if (attentionLabels.delete(id)) syncBlocked();
+			attentionRuns.delete(id);
 			syncBusy();
 			syncRefreshTimer();
 			publish();
 		});
 		subscribe(SUBAGENT_CONTROL_EVENT, (data) => {
 			if (!rootSession) return;
-			const notice = attentionNotice(data);
-			if (!notice || !runs.has(notice.runId)) return;
-			raiseAttention(notice.runId, notice.label);
+			const runId = attentionRunId(data);
+			if (!runId || !runs.has(runId)) return;
+			raiseAttention(runId);
 		});
 	}
 
 	return {
 		agentStarted() {
-			for (const id of attentionLabels.keys()) acknowledgedAttention.add(id);
+			for (const id of attentionRuns) acknowledgedAttention.add(id);
 			clearAttention();
 		},
 		sessionStarted({ hasUI, runs: restoredRuns }) {
 			if (!enabled || disposed || hasUI !== true) return;
 			rootSession = true;
 			replaceRuns(restoredRuns);
+		},
+		syncRuns() {
+			if (!enabled || !rootSession || disposed) return;
+			refresh();
 		},
 		async flush() {
 			while (draining || pendingReport) await drainPromise;

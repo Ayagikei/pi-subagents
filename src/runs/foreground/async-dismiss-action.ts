@@ -6,6 +6,8 @@ import { DIRS, type Details, type SubagentState } from "../../shared/types.ts";
 import { readStatus } from "../../shared/utils.ts";
 import { updateActiveRunIndex } from "../background/active-run-index.ts";
 import { reconcileAsyncRun } from "../background/stale-run-reconciler.ts";
+import { resultFilePath } from "../background/result-files.ts";
+import { ownsRun } from "../shared/run-ownership.ts";
 
 export function dismissRecoveredWorkflow(
 	state: SubagentState,
@@ -28,7 +30,7 @@ export function dismissRecoveredWorkflow(
 			details: { mode: "management", results: [] },
 		};
 	}
-	if (!state.currentSessionId || status.sessionId !== state.currentSessionId) {
+	if (!ownsRun(state.currentSessionId, status.sessionId)) {
 		return {
 			content: [{ type: "text", text: `Recovered workflow '${runId}' was not found in the active session.` }],
 			isError: true,
@@ -50,7 +52,7 @@ export function dismissRecoveredWorkflow(
 		};
 	}
 	let latestStatus = status;
-	const resultPath = path.join(DIRS.results, `${status.runId}.json`);
+	const resultPath = resultFilePath(DIRS.results, status.runId);
 	if (fs.existsSync(resultPath)) {
 		const reconciled = reconcileAsyncRun(asyncDir).status;
 		if (reconciled && reconciled.state !== "running") {

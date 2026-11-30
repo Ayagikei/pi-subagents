@@ -1,3 +1,5 @@
+import type { IntercomBridgeConfig } from "../shared/types.ts";
+
 // This is the established extension-to-extension transport. The structured
 // delegation API intentionally reuses it instead of adding a second event
 // protocol. Unstructured legacy direct payloads are rejected.
@@ -6,11 +8,6 @@ export const SUBAGENT_DELEGATION_STARTED_EVENT = "prompt-template:subagent:start
 export const SUBAGENT_DELEGATION_UPDATE_EVENT = "prompt-template:subagent:update";
 export const SUBAGENT_DELEGATION_RESPONSE_EVENT = "prompt-template:subagent:response";
 export const SUBAGENT_DELEGATION_CANCEL_EVENT = "prompt-template:subagent:cancel";
-
-export interface SubagentDelegationTurnBudget {
-	maxTurns: number;
-	graceTurns?: number;
-}
 
 export interface SubagentDelegationToolBudget {
 	soft?: number;
@@ -37,10 +34,11 @@ export interface SubagentDelegationRequest {
 	model?: string;
 	thinking?: SubagentDelegationThinking;
 	timeoutMs?: number;
-	turnBudget?: SubagentDelegationTurnBudget;
 	toolBudget?: SubagentDelegationToolBudget;
 	skill?: string | string[] | boolean;
 	artifacts?: boolean;
+	/** Per-launch bridge config; replaces the global `intercomBridge` config. Pass the same value to preflight to compare digests. */
+	intercomBridge?: IntercomBridgeConfig;
 	result: SubagentDelegationResultRequest;
 }
 
@@ -50,7 +48,41 @@ export interface SubagentDelegationStarted {
 	nodeId: string;
 }
 
+/**
+ * Cumulative usage for one attempt at one observation time. This snapshot is
+ * emitted only when every counter is known, finite, and non-negative. It does
+ * not combine retries or replace authoritative terminal usage; absence means
+ * unavailable, not zero. UPDATE `tokens` keeps its input-plus-output meaning.
+ */
+export interface SubagentDelegationUpdateUsage {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	turns: number;
+}
+
+/** Observed assistant-request errors and Pi retries, not provider-internal HTTP attempts. */
+export interface SubagentDelegationProviderDiagnostics {
+	errorCount: number;
+	lastError?: {
+		kind: "rate_limited" | "transient_other" | "unknown";
+		/** Fixed safe description; never the raw provider error/body. */
+		message: string;
+		at: number;
+	};
+	retry?: {
+		phase: "backoff" | "in_flight";
+		attempt: number;
+		maxAttempts: number;
+		delayMs: number;
+		/** Observation time of auto_retry_start; delayMs is Pi's planned delay. */
+		scheduledAt: number;
+	};
+}
+
 export interface SubagentDelegationUpdate extends SubagentDelegationStarted {
+	providerDiagnostics?: SubagentDelegationProviderDiagnostics;
 	runId?: string;
 	currentTool?: string;
 	currentToolArgs?: string;
@@ -61,6 +93,7 @@ export interface SubagentDelegationUpdate extends SubagentDelegationStarted {
 	toolCount?: number;
 	durationMs?: number;
 	tokens?: number;
+	usage?: SubagentDelegationUpdateUsage;
 }
 
 export type SubagentDelegationStatus =
@@ -69,7 +102,6 @@ export type SubagentDelegationStatus =
 	| "timed_out"
 	| "cancelled"
 	| "interrupted"
-	| "turn_budget_exhausted"
 	| "tool_budget_exhausted"
 	| "structured_output_failed"
 	| "acceptance_failed"
@@ -93,6 +125,7 @@ export interface SubagentDelegationUsage {
 }
 
 export interface SubagentDelegationTerminalResponse extends SubagentDelegationStarted {
+	providerDiagnostics?: SubagentDelegationProviderDiagnostics;
 	status: Exclude<SubagentDelegationStatus, "invalid_request">;
 	error?: string;
 	runId?: string;

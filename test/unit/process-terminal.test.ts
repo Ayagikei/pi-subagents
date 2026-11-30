@@ -3,11 +3,14 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
+import { ACTIVE_RUN_INDEX_DIR, updateActiveRunIndex } from "../../src/runs/background/active-run-index.ts";
 import {
 	finalizeProcessTerminal,
+	initializeProcessTerminal,
 	processTerminalPath,
 	readProcessTerminal,
 	sanitizeProcessTerminal,
+	unobservedRunnerExitPath,
 	writeProcessTerminalCandidate,
 } from "../../src/runs/background/process-terminal.ts";
 
@@ -27,6 +30,7 @@ test("process-terminal proof requires the matching runner instance and writer cl
 					closeObservedAt: 10,
 					exitCode: 0,
 					signal: null,
+					processTree: { state: "observed", mechanism: "posix-process-group", processGroupId: 123, verifiedAt: 11 },
 				}],
 			},
 		});
@@ -57,6 +61,27 @@ test("process-terminal proof requires the matching runner instance and writer cl
 	}
 });
 
+test("startup process-terminal candidate does not certify unobserved writers", () => {
+	const asyncDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-process-terminal-startup-"));
+	try {
+		initializeProcessTerminal(asyncDir, "run-startup", "runner-startup");
+		fs.writeFileSync(path.join(asyncDir, "status.json"), JSON.stringify({ runId: "run-startup", state: "running", lifecycleArtifactVersion: 3, steps: [{ agent: "worker", status: "running" }] }));
+		fs.writeFileSync(path.join(asyncDir, "events.jsonl"), "");
+
+		const proof = finalizeProcessTerminal(asyncDir, "run-startup", {
+			processInstanceId: "runner-startup",
+			closeObservedAt: 20,
+			exitCode: 1,
+			signal: null,
+		});
+
+		assert.equal(proof.state, "unknown");
+		assert.equal(proof.reason, "writer-close-unverified");
+	} finally {
+		fs.rmSync(asyncDir, { recursive: true, force: true });
+	}
+});
+
 test("process-terminal rejects missing writer close evidence", () => {
 	const asyncDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-process-terminal-"));
 	try {
@@ -77,6 +102,57 @@ test("process-terminal rejects missing writer close evidence", () => {
 		});
 		assert.equal(proof.state, "unknown");
 		assert.equal(proof.reason, "writer-close-unverified");
+	} finally {
+		fs.rmSync(asyncDir, { recursive: true, force: true });
+	}
+});
+
+test("process-terminal fails closed when process-tree verification is unknown", () => {
+	const asyncDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-process-terminal-"));
+	try {
+		writeProcessTerminalCandidate(asyncDir, {
+			version: 1,
+			runId: "run-tree-unknown",
+			runnerProcessInstanceId: "runner-tree-unknown",
+			expectedWriters: { "0": 1 },
+			writers: {
+				"0": [{
+					processInstanceId: "writer-tree-unknown",
+					kind: "pi-writer",
+					attempt: 0,
+					closeObservedAt: 10,
+					exitCode: 1,
+					signal: "SIGKILL",
+					processTree: { state: "unknown", reason: "verification-failed", diagnostic: "still live" },
+				}],
+			},
+		});
+		fs.writeFileSync(path.join(asyncDir, "status.json"), JSON.stringify({ runId: "run-tree-unknown", state: "failed", lifecycleArtifactVersion: 3, steps: [{ agent: "worker", status: "failed" }] }));
+		fs.writeFileSync(path.join(asyncDir, "events.jsonl"), "");
+		updateActiveRunIndex(asyncDir, "running");
+		const markerPath = path.join(path.dirname(asyncDir), ACTIVE_RUN_INDEX_DIR, path.basename(asyncDir));
+		const proof = finalizeProcessTerminal(asyncDir, "run-tree-unknown", {
+			processInstanceId: "runner-tree-unknown",
+			closeObservedAt: 20,
+			exitCode: 1,
+			signal: null,
+		});
+		assert.equal(proof.state, "unknown");
+		assert.equal(proof.reason, "process-tree-unverified");
+		assert.equal(fs.existsSync(markerPath), true);
+		fs.rmSync(processTerminalPath(asyncDir), { force: true });
+		const candidatePath = path.join(asyncDir, "process-terminal-candidate.json");
+		const candidate = JSON.parse(fs.readFileSync(candidatePath, "utf-8"));
+		candidate.writers["0"][0].processTree = { state: "observed", mechanism: "posix-process-group", processGroupId: 126, verifiedAt: 21 };
+		fs.writeFileSync(candidatePath, JSON.stringify(candidate));
+		const observed = finalizeProcessTerminal(asyncDir, "run-tree-unknown", {
+			processInstanceId: "runner-tree-unknown",
+			closeObservedAt: 30,
+			exitCode: 1,
+			signal: null,
+		});
+		assert.equal(observed.state, "observed");
+		assert.equal(fs.existsSync(markerPath), false);
 	} finally {
 		fs.rmSync(asyncDir, { recursive: true, force: true });
 	}
@@ -112,7 +188,7 @@ test("process-terminal preserves stopped non-resumability and requires lease rel
 			runnerProcessInstanceId: "stopped-runner",
 			expectedWriters: { "0": 1 },
 			writers: {
-				"0": [{ processInstanceId: "stopped-writer", kind: "pi-writer", attempt: 0, closeObservedAt: 10, exitCode: 0, signal: null }],
+				"0": [{ processInstanceId: "stopped-writer", kind: "pi-writer", attempt: 0, closeObservedAt: 10, exitCode: 0, signal: null, processTree: { state: "observed", mechanism: "posix-process-group", processGroupId: 124, verifiedAt: 11 } }],
 			},
 			revivalLeaseToken: "lease-token",
 			revivalLeaseReleaseAcknowledged: false,
@@ -161,7 +237,7 @@ test("process-terminal rejects cross-run observed sidecars and inconsistent expe
 			runnerProcessInstanceId: "runner-1",
 			expectedWriters: { "0": 0 },
 			writers: {
-				"0": [{ processInstanceId: "unexpected-writer", kind: "pi-writer", attempt: 0, closeObservedAt: 10, exitCode: 0, signal: null }],
+				"0": [{ processInstanceId: "unexpected-writer", kind: "pi-writer", attempt: 0, closeObservedAt: 10, exitCode: 0, signal: null, processTree: { state: "observed", mechanism: "posix-process-group", processGroupId: 125, verifiedAt: 11 } }],
 			},
 		});
 		fs.writeFileSync(path.join(asyncDir, "status.json"), JSON.stringify({ runId: "actual-run", state: "complete", lifecycleArtifactVersion: 3, steps: [{ agent: "worker", status: "complete" }] }));
@@ -197,7 +273,42 @@ test("process-terminal reports unknown when the runner candidate is unavailable"
 			runId: "run-2",
 			runnerProcessInstanceId: "runner-2",
 			reason: "runner-candidate-missing",
+			instances: [{ kind: "runner", processInstanceId: "runner-2", closeObservedAt: 40, exitCode: 1, signal: null }],
 		});
+	} finally {
+		fs.rmSync(asyncDir, { recursive: true, force: true });
+	}
+});
+
+test("process-terminal adds the observed runner exit to a sticky runner-published unknown proof", () => {
+	const asyncDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-process-terminal-"));
+	try {
+		const sticky = { version: 1, state: "unknown", runId: "run-3", runnerProcessInstanceId: "runner-3", reason: "process-tree-unverified", diagnostic: "Worktree setup settlement unknown" };
+		fs.writeFileSync(path.join(asyncDir, "process-terminal.json"), JSON.stringify(sticky));
+		const exit = { processInstanceId: "runner-3", closeObservedAt: 50, exitCode: null, signal: "SIGKILL" };
+		const expected = { ...sticky, instances: [{ kind: "runner", ...exit }] };
+
+		assert.deepEqual(finalizeProcessTerminal(asyncDir, "run-3", exit), expected);
+		assert.deepEqual(readProcessTerminal(asyncDir, { runId: "run-3", runnerProcessInstanceId: "runner-3" }), expected);
+	} finally {
+		fs.rmSync(asyncDir, { recursive: true, force: true });
+	}
+});
+
+test("process-terminal shows an unobserved runner exit only for the pending proof's own runner", () => {
+	const asyncDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-process-terminal-"));
+	try {
+		initializeProcessTerminal(asyncDir, "run-4", "runner-4");
+		const unobserved = (runnerProcessInstanceId: string) => fs.writeFileSync(unobservedRunnerExitPath(asyncDir), JSON.stringify({ version: 1, state: "unknown", runId: "run-4", runnerProcessInstanceId, reason: "observer-unavailable" }));
+
+		unobserved("runner-earlier");
+		assert.equal(readProcessTerminal(asyncDir)?.state, "pending");
+
+		unobserved("runner-4");
+		assert.equal(readProcessTerminal(asyncDir)?.reason, "observer-unavailable");
+
+		fs.writeFileSync(unobservedRunnerExitPath(asyncDir), "{");
+		assert.equal(readProcessTerminal(asyncDir)?.reason, "proof-write-failed");
 	} finally {
 		fs.rmSync(asyncDir, { recursive: true, force: true });
 	}

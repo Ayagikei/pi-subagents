@@ -3,9 +3,9 @@ import { describe, it } from "node:test";
 import {
 	DEFAULT_ASYNC_TIMEOUT_MS,
 	DEFAULT_FOREGROUND_TIMEOUT_MS,
-	resolveConfigDefaultTimeoutMs,
 	resolveSingleAgentLaunchTimeout,
 } from "../../src/runs/foreground/subagent-executor.ts";
+import { resolveConfigDefaultTimeoutMs } from "../../src/extension/config.ts";
 
 describe("single-agent launch timeout wiring", () => {
 	it("async runs default to DEFAULT_ASYNC_TIMEOUT_MS when no explicit/agent timeout", () => {
@@ -18,6 +18,13 @@ describe("single-agent launch timeout wiring", () => {
 		assert.deepEqual(resolveSingleAgentLaunchTimeout({}, false), {
 			timeoutMs: DEFAULT_FOREGROUND_TIMEOUT_MS,
 		});
+	});
+
+	it("gives an interactive session's async runs no default deadline, while config, explicit and foreground deadlines still apply", () => {
+		assert.deepEqual(resolveSingleAgentLaunchTimeout({}, true, undefined, true), {});
+		assert.deepEqual(resolveSingleAgentLaunchTimeout({}, true, 5_400_000, true), { timeoutMs: 5_400_000 });
+		assert.deepEqual(resolveSingleAgentLaunchTimeout({ timeoutMs: 5_000 }, true, undefined, true), { timeoutMs: 5_000 });
+		assert.deepEqual(resolveSingleAgentLaunchTimeout({}, false, undefined, true), { timeoutMs: DEFAULT_FOREGROUND_TIMEOUT_MS });
 	});
 
 	it("explicit timeoutMs wins over the async default", () => {
@@ -36,6 +43,16 @@ describe("single-agent launch timeout wiring", () => {
 		const result = resolveSingleAgentLaunchTimeout({ timeoutMs: 0 }, true);
 		assert.ok(result.error);
 		assert.match(result.error!, /positive integer/);
+	});
+
+	it("rejects explicit timeouts above the maximum schedulable timer delay", () => {
+		for (const key of ["timeoutMs", "maxRuntimeMs"] as const) {
+			const result = resolveSingleAgentLaunchTimeout({ [key]: 2_147_483_648 }, true);
+			assert.equal(result.error, `${key} must be a positive integer no larger than 2147483647.`);
+		}
+		assert.deepEqual(resolveSingleAgentLaunchTimeout({ timeoutMs: 2_147_483_647 }, true), {
+			timeoutMs: 2_147_483_647,
+		});
 	});
 
 	it("rejects mismatched alias values", () => {

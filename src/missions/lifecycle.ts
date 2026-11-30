@@ -1,8 +1,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { createHash } from "node:crypto";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { writePrivateAtomicJson } from "../shared/atomic-json.ts";
-import type { Details, SubagentRunMode } from "../shared/types.ts";
+import { PROMPT_REDACTED } from "../shared/utils.ts";
+import type { AcceptanceLedgerStatus, Details, SubagentRunMode } from "../shared/types.ts";
 import { validateMissionLaunch } from "./actions.ts";
 import type { MissionArtifact, MissionRecord, MissionRunLink, MissionRunMode, MissionStatus, MissionStoreConfig, MissionStoreLocation } from "./types.ts";
 import { createMission, MissionNotFoundError, missionRecordPath, readMission, resolveMissionStoreLocation, updateMission, validateMissionId } from "./store.ts";
@@ -20,6 +22,7 @@ export interface MissionLaunchParams {
 export interface MissionLaunchBinding {
 	missionId: string;
 	location: MissionStoreLocation;
+	/** True when the launch made the mission without a `mission` or `missionId` request. */
 	autoCreated: boolean;
 	announceInContent?: boolean;
 }
@@ -32,6 +35,7 @@ interface PersistedMissionBinding {
 	globalIndexDir: string;
 	writeGlobalIndex: boolean;
 	retainTerminal?: number;
+	autoCreated: boolean;
 }
 
 function workflowObjective(params: MissionLaunchParams): string | undefined {
@@ -45,11 +49,6 @@ function workflowObjective(params: MissionLaunchParams): string | undefined {
 		if (task) return task;
 	}
 	return undefined;
-}
-
-function conciseTitle(objective: string): string {
-	const firstLine = objective.split(/\r?\n/, 1)[0]?.trim() || objective.trim();
-	return firstLine.length > 100 ? `${firstLine.slice(0, 97)}...` : firstLine;
 }
 
 export function prepareMissionLaunch(input: {
@@ -73,17 +72,18 @@ export function prepareMissionLaunch(input: {
 		return { missionId, location, autoCreated: false, announceInContent: true };
 	}
 	const mission = input.params.mission !== undefined ? validateMissionLaunch(input.params.mission) : undefined;
-	const title = mission?.title || conciseTitle(objective!);
+	const promptDerivedObjective = mission?.objective ?? (mission ? mission.title : objective ? PROMPT_REDACTED : undefined);
+	const title = mission?.title || PROMPT_REDACTED;
 	const record = createMission(location, {
 		title,
-		objective: mission?.objective || objective || title,
+		objective: promptDerivedObjective || title,
 		...(mission?.goal === true ? { goal: true as const } : {}),
 		...(mission?.budget ? { budget: mission.budget } : {}),
 		status: "active",
 		...(mission?.labels ? { labels: mission.labels } : {}),
 		...(input.ownerSessionId ? { ownerSessionId: input.ownerSessionId } : {}),
 	}, new Date(), input.config?.retainTerminal);
-	return { missionId: record.id, location, autoCreated: true, announceInContent: true };
+	return { missionId: record.id, location, autoCreated: input.params.mission === undefined, announceInContent: true };
 }
 
 function toolResultIsError(result: AgentToolResult<Details>): boolean {
@@ -101,14 +101,38 @@ function runStatusForResult(result: AgentToolResult<Details>): string {
 	return "completed";
 }
 
-function missionStatusForRun(record: MissionRecord, runId: string, runStatus: string): MissionStatus {
+/** Acceptance statuses that mean nobody accepted the child's result. */
+const UNACCEPTED_ACCEPTANCE_STATUSES = new Set<string | undefined>(["pending", "claimed", "review-required", "rejected"] satisfies AcceptanceLedgerStatus[]);
+
+/** The first unaccepted acceptance status among child results, else the first status found. */
+export function missionAcceptanceStatus(results: unknown): string | undefined {
+	const statuses = (Array.isArray(results) ? results : [])
+		.map((result) => (result as { acceptance?: { status?: unknown } } | null | undefined)?.acceptance?.status)
+		.filter((status): status is string => typeof status === "string" && status.trim() !== "");
+	return statuses.find((status) => UNACCEPTED_ACCEPTANCE_STATUSES.has(status)) ?? statuses[0];
+}
+
+/**
+ * The status of a mission whose runs all finished successfully. Every path that
+ * completes a mission from run state goes through here.
+ */
+export function finishedMissionStatus(record: MissionRecord, autoCreated: boolean, runAcceptance: ReadonlyArray<{ runId: string; status: string | undefined }>): "completed" | "waiting" {
+	// Nobody is expected to close a mission made by default for an ordinary launch.
+	if (autoCreated) return "completed";
+	if (runAcceptance.some((run) => UNACCEPTED_ACCEPTANCE_STATUSES.has(run.status))) return "waiting";
+	// A run reported here supersedes its older workflow child record.
+	const reported = new Set<string | undefined>(runAcceptance.map((run) => run.runId));
+	return record.workflowChildren.some((child) => !reported.has(child.runId) && UNACCEPTED_ACCEPTANCE_STATUSES.has(child.acceptanceStatus)) ? "waiting" : "completed";
+}
+
+function missionStatusForRun(record: MissionRecord, runId: string, runStatus: string, acceptanceStatus: string | undefined, autoCreated: boolean): MissionStatus {
 	if (record.status === "completed" || record.status === "failed" || record.status === "cancelled") return record.status;
 	if (runStatus === "active" || runStatus === "queued" || runStatus === "running") return "active";
 	if (record.goal) return "active";
 	if (runStatus === "paused") return "waiting";
 	const otherActive = record.runs.some((run) => run.runId !== runId && (run.status === "active" || run.status === "queued" || run.status === "running"));
 	if (otherActive) return "active";
-	if (runStatus === "completed" || runStatus === "complete") return "completed";
+	if (runStatus === "completed" || runStatus === "complete") return finishedMissionStatus(record, autoCreated, [{ runId, status: acceptanceStatus }]);
 	if (runStatus === "stopped" || runStatus === "rejected" || runStatus === "cancelled") return "cancelled";
 	return "failed";
 }
@@ -157,6 +181,7 @@ function persistedBinding(binding: MissionLaunchBinding): PersistedMissionBindin
 		globalIndexDir: binding.location.globalIndexDir,
 		writeGlobalIndex: binding.location.writeGlobalIndex,
 		...(binding.location.retainTerminal !== undefined ? { retainTerminal: binding.location.retainTerminal } : {}),
+		autoCreated: binding.autoCreated,
 	};
 }
 
@@ -203,7 +228,7 @@ export function attachMissionToLaunchResult(input: {
 		...(usage ? { usage } : {}),
 	};
 	let mission = updateMission(input.binding.location, input.binding.missionId, {
-		status: missionStatusForRun(current, runId, runStatus),
+		status: missionStatusForRun(current, runId, runStatus, missionAcceptanceStatus(input.result.details.results), input.binding.autoCreated),
 		addRuns: [run],
 		addArtifacts: artifactsForResult(input.result),
 		...(firstText(input.result) && runStatus !== "active" ? { summary: firstText(input.result)! } : {}),
@@ -214,13 +239,15 @@ export function attachMissionToLaunchResult(input: {
 		const statusPath = path.join(input.result.details.asyncDir, "status.json");
 		if (fs.existsSync(statusPath)) {
 			try {
-				const status = JSON.parse(fs.readFileSync(statusPath, "utf-8")) as { state?: unknown };
+				const status = JSON.parse(fs.readFileSync(statusPath, "utf-8")) as { state?: unknown; steps?: unknown };
 				if (typeof status.state === "string" && !["queued", "running"].includes(status.state)) {
 					mission = syncMissionFromAsyncCompletion({
 						runId,
 						asyncDir: input.result.details.asyncDir,
 						mode: input.result.details.mode,
 						state: status.state,
+						// A run that finished before this launch result was attached keeps its acceptance in the status steps.
+						...(Array.isArray(status.steps) ? { results: status.steps.map((step) => ({ acceptance: (step as { acceptance?: unknown } | null)?.acceptance })) } : {}),
 						...(firstText(input.result) ? { summary: firstText(input.result) } : {}),
 					}) ?? mission;
 				}
@@ -264,9 +291,11 @@ function parsePersistedBinding(value: unknown, source: string): MissionLaunchBin
 	}
 	if (typeof input.writeGlobalIndex !== "boolean") throw new Error(`${source}.writeGlobalIndex must be boolean`);
 	if (input.retainTerminal !== undefined && (!Number.isInteger(input.retainTerminal) || (input.retainTerminal as number) < 1)) throw new Error(`${source}.retainTerminal must be a positive integer`);
+	if (input.autoCreated !== undefined && typeof input.autoCreated !== "boolean") throw new Error(`${source}.autoCreated must be boolean`);
 	return {
 		missionId: validateMissionId(input.missionId, `${source}.missionId`),
-		autoCreated: false,
+		// Bindings saved before this field existed belong to runs that completed their mission without an acceptance check.
+		autoCreated: input.autoCreated !== false,
 		location: {
 			projectRoot: input.projectRoot as string,
 			missionDir: input.missionDir as string,
@@ -280,7 +309,12 @@ function parsePersistedBinding(value: unknown, source: string): MissionLaunchBin
 export function readMissionBinding(asyncDir: string): MissionLaunchBinding | undefined {
 	const bindingPath = path.join(asyncDir, MISSION_BINDING_FILE);
 	if (!fs.existsSync(bindingPath)) return undefined;
-	return parsePersistedBinding(JSON.parse(fs.readFileSync(bindingPath, "utf-8")), bindingPath);
+	const raw = fs.readFileSync(bindingPath, "utf-8");
+	try {
+		return parsePersistedBinding(JSON.parse(raw), bindingPath);
+	} catch (error) {
+		throw new Error(`Invalid mission binding file '${bindingPath}': ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+	}
 }
 
 export function syncMissionFromAsyncCompletion(value: unknown): MissionRecord | undefined {
@@ -297,13 +331,17 @@ export function syncMissionFromAsyncCompletion(value: unknown): MissionRecord | 
 		current = readMission(binding.location, binding.missionId);
 	} catch (error) {
 		if (!(error instanceof MissionNotFoundError)) throw error;
+		const reason = "mission-record-missing";
+		const markerId = createHash("sha256").update(JSON.stringify([runId, binding.missionId, reason])).digest("hex");
+		const markerPath = path.join(event.asyncDir, `.mission-sync-skipped-${markerId}.json`);
 		try {
+			fs.writeFileSync(markerPath, `${JSON.stringify({ runId, missionId: binding.missionId, reason })}\n`, { encoding: "utf-8", mode: 0o600, flag: "wx" });
 			fs.appendFileSync(path.join(event.asyncDir, "events.jsonl"), `${JSON.stringify({
 				type: "subagent.mission.sync.skipped",
 				ts: Date.now(),
 				runId,
 				missionId: binding.missionId,
-				reason: "mission-record-missing",
+				reason,
 				missionPath: missionRecordPath(binding.location, binding.missionId),
 			})}\n`, "utf-8");
 		} catch {
@@ -347,8 +385,9 @@ export function syncMissionFromAsyncCompletion(value: unknown): MissionRecord | 
 				? "stopped"
 				: "failed";
 	const workflowChildTerminal = !["running", "queued", "active", "paused"].includes(workflowChildStatus);
+	const acceptanceStatus = missionAcceptanceStatus(event.results);
 	return updateMission(binding.location, binding.missionId, {
-		status: missionStatusForRun(current, runId, runStatus),
+		status: missionStatusForRun(current, runId, runStatus, acceptanceStatus, binding.autoCreated),
 		addRuns: [{ runId, mode: typeof event.mode === "string" && ["single", "parallel", "chain", "workflow"].includes(event.mode) ? event.mode as SubagentRunMode : "external", asyncDir: event.asyncDir, status: runStatus, completedAt, ...(usage && usage.tokens > 0 ? { usage } : {}) }],
 		addArtifacts: artifacts,
 		...(workflowRunId && workflowKey ? { upsertWorkflowChildren: [{
@@ -358,6 +397,7 @@ export function syncMissionFromAsyncCompletion(value: unknown): MissionRecord | 
 			status: workflowChildStatus,
 			artifactPaths: artifacts.map((artifact) => artifact.path),
 			...(workflowChildTerminal ? { completedAt } : {}),
+			...(acceptanceStatus ? { acceptanceStatus } : {}),
 			heartbeat: { status: workflowChildStatus, ...(summary ? { message: summary } : {}) },
 		}] } : {}),
 		...(summary ? { summary } : {}),

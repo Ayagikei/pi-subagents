@@ -9,7 +9,9 @@ import {
 	SUBAGENT_DELEGATION_UPDATE_EVENT,
 	type SubagentDelegationRequest,
 	type SubagentDelegationResponse,
+	type SubagentDelegationUpdate,
 } from "../../src/api/delegation.ts";
+import { toSubagentDelegationExecutionParams } from "../../src/slash/delegation-adapters.ts";
 import { parseSubagentDelegationRequest } from "../../src/slash/delegation-request.ts";
 import {
 	registerPromptTemplateDelegationBridge,
@@ -55,7 +57,6 @@ const request: SubagentDelegationRequest = {
 	model: "openai/gpt-5",
 	thinking: "high",
 	timeoutMs: 1_000,
-	turnBudget: { maxTurns: 4, graceTurns: 1 },
 	toolBudget: { soft: 3, hard: 5, block: "*" },
 	skill: ["review"],
 	artifacts: true,
@@ -81,6 +82,7 @@ describe("public subagent delegation contract", () => {
 			[{ ...request, output: false }, /Unsupported delegation field: output/],
 			[{ ...request, acceptance: false }, /Unsupported delegation field: acceptance/],
 			[{ ...request, agentContract: { version: 1 } }, /Unsupported delegation field: agentContract/],
+			[{ ...request, turnBudget: { maxTurns: 5 } }, /Unsupported delegation field: turnBudget/],
 			[{ ...request, result: { kind: "text", schema: {} } }, /result.schema is not supported/],
 			[{ ...request, result: { kind: "structured" } }, /result.schema must be a JSON Schema object/],
 			[{ ...request, task: "é".repeat(524_289) }, /task exceeds 1 MiB/],
@@ -107,6 +109,29 @@ describe("public subagent delegation contract", () => {
 		if (parsed.ok) assert.deepEqual(parsed.request.toolBudget, zeroBudget);
 		for (const soft of [0, 1]) {
 			assert.equal(parseSubagentDelegationRequest({ ...request, toolBudget: { ...zeroBudget, soft } }).ok, false);
+		}
+	});
+
+	it("accepts a per-launch intercomBridge override and forwards it to execution", () => {
+		const intercomBridge = { mode: "off" as const };
+		const parsed = parseSubagentDelegationRequest({ ...request, intercomBridge });
+		assert.equal(parsed.ok, true);
+		if (parsed.ok) {
+			assert.deepEqual(parsed.request.intercomBridge, intercomBridge);
+			assert.notEqual(parsed.request.intercomBridge, intercomBridge, "parsed request must not alias the caller's object");
+			assert.deepEqual(toSubagentDelegationExecutionParams(parsed.request).intercomBridge, intercomBridge);
+		}
+		assert.equal("intercomBridge" in toSubagentDelegationExecutionParams(request), false);
+		const malformed = [
+			[{ ...request, intercomBridge: { mode: "loud" } }, /intercomBridge\.mode is invalid/],
+			[{ ...request, intercomBridge: { extra: true } }, /intercomBridge\.extra is not supported/],
+			[{ ...request, intercomBridge: "off" }, /intercomBridge must be an object/],
+			[{ ...request, intercomBridge: { instructionFile: "x".repeat(1025) } }, /intercomBridge\.instructionFile exceeds 1 KiB/],
+		] as const;
+		for (const [input, expected] of malformed) {
+			const rejected = parseSubagentDelegationRequest(input);
+			assert.equal(rejected.ok, false);
+			if (!rejected.ok) assert.match(rejected.error, expected);
 		}
 	});
 
@@ -185,11 +210,8 @@ describe("public subagent delegation contract", () => {
 			cwd: "/repo",
 			model: "openai/gpt-5",
 			timeoutMs: 1_000,
-			turnBudget: { maxTurns: 4, graceTurns: 1 },
-			enforceHardTurnLimit: true,
 			toolBudget: { soft: 3, hard: 5, block: "*" },
 			skill: ["review"],
-			output: false,
 			acceptance: false,
 			artifacts: true,
 			delegatedThinkingOverride: "high",
@@ -198,6 +220,281 @@ describe("public subagent delegation contract", () => {
 			foregroundOnly: true,
 			clarify: false,
 		});
+		bridge.dispose();
+	});
+
+	it("reports a blocked foreground tool attempt as tool_budget_exhausted", async () => {
+		const events = new FakeEvents();
+		const responses: SubagentDelegationResponse[] = [];
+		events.on(SUBAGENT_DELEGATION_RESPONSE_EVENT, (payload) => responses.push(payload as SubagentDelegationResponse));
+		const bridge = registerPromptTemplateDelegationBridge({
+			events,
+			getContext: () => ({ cwd: "/repo" }),
+			execute: async () => { throw new Error("legacy executor must remain separate"); },
+			executeStructured: async () => ({
+				details: {
+					mode: "single",
+					results: [{
+						agent: "reviewer",
+						exitCode: 0,
+						toolBudgetBlocked: true,
+						finalOutput: "The required tool was blocked.",
+						usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+					}],
+				},
+			}),
+		});
+		events.emit(SUBAGENT_DELEGATION_REQUEST_EVENT, { ...request, result: { kind: "text" as const } });
+		while (responses.length === 0) await tick();
+		assert.deepEqual(responses, [{
+			requestId: "attempt-1",
+			ownerRunId: "owner-1",
+			nodeId: "node-1",
+			status: "tool_budget_exhausted",
+			agent: "reviewer",
+			exitCode: 0,
+			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1, toolCalls: 0, durationMs: 0 },
+		} satisfies SubagentDelegationResponse]);
+		bridge.dispose();
+	});
+
+	it("delivers diagnostics-only replacement updates and clears active retry from terminal responses", async () => {
+		const events = new FakeEvents();
+		const updates: SubagentDelegationUpdate[] = [];
+		events.on(SUBAGENT_DELEGATION_UPDATE_EVENT, (payload) => updates.push(payload as SubagentDelegationUpdate));
+		const lastError = { kind: "rate_limited" as const, message: "Assistant request was rate limited.", at: 100 };
+		const retry = { phase: "backoff" as const, attempt: 1, maxAttempts: 3, delayMs: 1000, scheduledAt: 110 };
+		const history = { errorCount: 1, lastError };
+		const bridge = registerPromptTemplateDelegationBridge({
+			events,
+			getContext: () => ({ cwd: "/repo" }),
+			execute: async () => { throw new Error("legacy executor must remain separate"); },
+			executeStructured: async (_id, _params, _signal, _ctx, onUpdate) => {
+				const send = (providerDiagnostics?: SubagentDelegationUpdate["providerDiagnostics"]) => onUpdate({ details: {
+					progress: [{ agent: "reviewer", tokens: 0, providerDiagnostics }],
+				} });
+				send();
+				send(history);
+				send({ ...history, lastError: { ...lastError } }); // equal copied snapshot is a heartbeat
+				send({ ...history, retry });
+				send({ ...history, retry: { ...retry, phase: "in_flight" } });
+				send({ ...history, errorCount: 2 });
+				// Mutating an internal adapter input must not mutate prior public snapshots.
+				lastError.at = 999;
+				retry.delayMs = 999;
+				return { details: { results: [{ agent: "reviewer", exitCode: 0, finalOutput: "done", providerDiagnostics: { ...history, errorCount: 2, retry } }] } };
+			},
+		});
+		try {
+			const responsePromise = once(events, SUBAGENT_DELEGATION_RESPONSE_EVENT);
+			events.emit(SUBAGENT_DELEGATION_REQUEST_EVENT, { ...request, result: { kind: "text" as const } });
+			const response = await responsePromise as SubagentDelegationResponse;
+			assert.equal(updates.length, 5);
+			assert.equal(updates[0]?.providerDiagnostics, undefined);
+			assert.equal(updates[1]?.providerDiagnostics?.lastError?.at, 100);
+			assert.equal(updates[2]?.providerDiagnostics?.retry?.delayMs, 1000);
+			assert.equal(updates[2]?.providerDiagnostics?.retry?.phase, "backoff");
+			assert.equal(updates[3]?.providerDiagnostics?.retry?.phase, "in_flight");
+			assert.equal(updates[4]?.providerDiagnostics?.retry, undefined);
+			assert.equal(updates[4]?.providerDiagnostics?.errorCount, 2);
+			assert.equal(response.status, "completed");
+			if (response.status === "invalid_request") assert.fail("expected terminal response");
+			assert.equal(response.providerDiagnostics?.errorCount, 2);
+			assert.equal(response.providerDiagnostics?.retry, undefined);
+		} finally {
+			bridge.dispose();
+		}
+	});
+
+	it("suppresses unchanged structured delegation heartbeat snapshots", async () => {
+		const events = new FakeEvents();
+		const updates: SubagentDelegationUpdate[] = [];
+		events.on(SUBAGENT_DELEGATION_UPDATE_EVENT, (payload) => updates.push(payload as SubagentDelegationUpdate));
+		const bridge = registerPromptTemplateDelegationBridge({
+			events,
+			getContext: () => ({ cwd: "/repo" }),
+			execute: async () => { throw new Error("legacy executor must remain separate"); },
+			executeStructured: async (_id, _params, _signal, _ctx, onUpdate) => {
+				const progress = {
+					index: 0,
+					agent: "reviewer",
+					currentTool: "read",
+					currentToolArgs: "{\"path\":\"evidence.md\"}",
+					recentOutput: ["Reading evidence"],
+					recentTools: [{ tool: "read", args: "evidence.md" }],
+					model: "openai/gpt-5",
+					toolCount: 1,
+					durationMs: 1_000,
+					tokens: 8,
+				};
+				onUpdate({ details: { mode: "single", runId: "run-heartbeat", results: [{ agent: "reviewer", model: "openai/gpt-5" }], progress: [progress] } });
+				onUpdate({ details: { mode: "single", runId: "run-heartbeat", results: [{ agent: "reviewer", model: "openai/gpt-5" }], progress: [{ ...progress, durationMs: 2_000 }] } });
+				return {
+					details: {
+						mode: "single",
+						runId: "run-heartbeat",
+						results: [{ agent: "reviewer", exitCode: 0, model: "openai/gpt-5", finalOutput: "done", usage: { input: 4, output: 4, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 } }],
+					},
+				};
+			},
+		});
+		const responsePromise = once(events, SUBAGENT_DELEGATION_RESPONSE_EVENT);
+		events.emit(SUBAGENT_DELEGATION_REQUEST_EVENT, { ...request, result: { kind: "text" as const } });
+		const response = await responsePromise as SubagentDelegationResponse;
+		assert.equal(updates.length, 1);
+		assert.equal(updates[0]?.durationMs, 1_000);
+		assert.equal(response.status, "completed");
+		bridge.dispose();
+	});
+
+	it("delivers structured delegation updates when progress or bounded output changes", async () => {
+		const events = new FakeEvents();
+		const updates: SubagentDelegationUpdate[] = [];
+		events.on(SUBAGENT_DELEGATION_UPDATE_EVENT, (payload) => updates.push(payload as SubagentDelegationUpdate));
+		const bridge = registerPromptTemplateDelegationBridge({
+			events,
+			getContext: () => ({ cwd: "/repo" }),
+			execute: async () => { throw new Error("legacy executor must remain separate"); },
+			executeStructured: async (_id, _params, _signal, _ctx, onUpdate) => {
+				const common = {
+					index: 0,
+					agent: "reviewer",
+					model: "openai/gpt-5",
+					toolCount: 1,
+					tokens: 8,
+				};
+				onUpdate({ details: { mode: "single", runId: "run-progress", results: [{ agent: "reviewer", model: "openai/gpt-5" }], progress: [{ ...common, currentTool: "read", recentOutput: ["Reading evidence"], recentTools: [{ tool: "read", args: "evidence.md" }], durationMs: 1_000 }] } });
+				onUpdate({ details: { mode: "single", runId: "run-progress", results: [{ agent: "reviewer", model: "openai/gpt-5" }], progress: [{ ...common, currentTool: "read", recentOutput: ["Reading evidence"], recentTools: [{ tool: "read", args: "evidence.md" }], durationMs: 2_000 }] } });
+				onUpdate({ details: { mode: "single", runId: "run-progress", results: [{ agent: "reviewer", model: "openai/gpt-5" }], progress: [{ ...common, currentTool: "write", currentToolArgs: "{\"path\":\"report.md\"}", recentOutput: ["Wrote report"], recentOutputLines: ["Wrote report"], recentTools: [{ tool: "read", args: "evidence.md" }, { tool: "write", args: "report.md" }], toolCount: 2, tokens: 16, durationMs: 3_000 }] } });
+				return { details: { mode: "single", runId: "run-progress", results: [{ agent: "reviewer", exitCode: 0, model: "openai/gpt-5", finalOutput: "done", usage: { input: 8, output: 8, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 } }] } };
+			},
+		});
+		const responsePromise = once(events, SUBAGENT_DELEGATION_RESPONSE_EVENT);
+		events.emit(SUBAGENT_DELEGATION_REQUEST_EVENT, { ...request, result: { kind: "text" as const } });
+		assert.equal((await responsePromise as SubagentDelegationResponse).status, "completed");
+		assert.equal(updates.length, 2);
+		assert.equal(updates[1]?.currentTool, "write");
+		assert.equal(updates[1]?.recentOutput, "Wrote report");
+		assert.deepEqual(updates[1]?.recentTools, [{ tool: "read", args: "evidence.md" }, { tool: "write", args: "report.md" }]);
+		bridge.dispose();
+	});
+
+	it("emits a structured delegation update when only cumulative cache or turn counters change", async () => {
+		const events = new FakeEvents();
+		const updates: SubagentDelegationUpdate[] = [];
+		events.on(SUBAGENT_DELEGATION_UPDATE_EVENT, (payload) => updates.push(payload as SubagentDelegationUpdate));
+		const bridge = registerPromptTemplateDelegationBridge({
+			events,
+			getContext: () => ({ cwd: "/repo" }),
+			execute: async () => { throw new Error("legacy executor must remain separate"); },
+			executeStructured: async (_id, _params, _signal, _ctx, onUpdate) => {
+				const base = {
+					index: 0,
+					agent: "reviewer",
+					currentTool: "read",
+					toolCount: 1,
+					durationMs: 1_000,
+					tokens: 16,
+					inputTokens: 8,
+					outputTokens: 8,
+					cacheRead: 0,
+					cacheWrite: 0,
+					turnCount: 1,
+				};
+				onUpdate({ details: { mode: "single", runId: "run-usage", results: [{ agent: "reviewer", model: "openai/gpt-5" }], progress: [base] } });
+				// Exact duplicate: tokens/tool progress and usage counters are unchanged, so this is a heartbeat.
+				onUpdate({ details: { mode: "single", runId: "run-usage", results: [{ agent: "reviewer", model: "openai/gpt-5" }], progress: [{ ...base }] } });
+				onUpdate({ details: { mode: "single", runId: "run-usage", results: [{ agent: "reviewer", model: "openai/gpt-5" }], progress: [{ ...base, cacheRead: 4 }] } });
+				onUpdate({ details: { mode: "single", runId: "run-usage", results: [{ agent: "reviewer", model: "openai/gpt-5" }], progress: [{ ...base, cacheRead: 4, cacheWrite: 2 }] } });
+				onUpdate({ details: { mode: "single", runId: "run-usage", results: [{ agent: "reviewer", model: "openai/gpt-5" }], progress: [{ ...base, cacheRead: 4, cacheWrite: 2, turnCount: 2 }] } });
+				return {
+					details: {
+						mode: "single",
+						runId: "run-usage",
+						results: [{ agent: "reviewer", exitCode: 0, model: "openai/gpt-5", finalOutput: "done", usage: { input: 8, output: 8, cacheRead: 4, cacheWrite: 2, cost: 0, turns: 2 } }],
+					},
+				};
+			},
+		});
+		const responsePromise = once(events, SUBAGENT_DELEGATION_RESPONSE_EVENT);
+		events.emit(SUBAGENT_DELEGATION_REQUEST_EVENT, { ...request, result: { kind: "text" as const } });
+		assert.equal((await responsePromise as SubagentDelegationResponse).status, "completed");
+		assert.equal(updates.length, 4);
+		assert.deepEqual(updates[0]?.usage, { input: 8, output: 8, cacheRead: 0, cacheWrite: 0, turns: 1 });
+		assert.deepEqual(updates[1]?.usage, { input: 8, output: 8, cacheRead: 4, cacheWrite: 0, turns: 1 });
+		assert.deepEqual(updates[2]?.usage, { input: 8, output: 8, cacheRead: 4, cacheWrite: 2, turns: 1 });
+		assert.deepEqual(updates[3]?.usage, { input: 8, output: 8, cacheRead: 4, cacheWrite: 2, turns: 2 });
+		bridge.dispose();
+	});
+
+	it("omits usage from a structured delegation update when counters are absent or invalid", async () => {
+		const events = new FakeEvents();
+		const updates: SubagentDelegationUpdate[] = [];
+		events.on(SUBAGENT_DELEGATION_UPDATE_EVENT, (payload) => updates.push(payload as SubagentDelegationUpdate));
+		const bridge = registerPromptTemplateDelegationBridge({
+			events,
+			getContext: () => ({ cwd: "/repo" }),
+			execute: async () => { throw new Error("legacy executor must remain separate"); },
+			executeStructured: async (_id, _params, _signal, _ctx, onUpdate) => {
+				onUpdate({ details: { mode: "single", runId: "run-invalid", results: [{ agent: "reviewer", model: "openai/gpt-5" }], progress: [{ index: 0, agent: "reviewer", currentTool: "read", toolCount: 1, tokens: 8 }] } });
+				onUpdate({ details: { mode: "single", runId: "run-invalid", results: [{ agent: "reviewer", model: "openai/gpt-5" }], progress: [{ index: 0, agent: "reviewer", currentTool: "write", toolCount: 2, tokens: 16, inputTokens: -1, outputTokens: 8, cacheRead: 0, cacheWrite: 0, turnCount: 1 }] } });
+				onUpdate({ details: { mode: "single", runId: "run-invalid", results: [{ agent: "reviewer", model: "openai/gpt-5" }], progress: [{ index: 0, agent: "reviewer", currentTool: "grep", toolCount: 3, tokens: 16, inputTokens: 8, outputTokens: Number.NaN, cacheRead: 0, cacheWrite: 0, turnCount: 1 }] } });
+				return {
+					details: {
+						mode: "single",
+						runId: "run-invalid",
+						results: [{ agent: "reviewer", exitCode: 0, model: "openai/gpt-5", finalOutput: "done", usage: { input: 8, output: 8, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 } }],
+					},
+				};
+			},
+		});
+		const responsePromise = once(events, SUBAGENT_DELEGATION_RESPONSE_EVENT);
+		events.emit(SUBAGENT_DELEGATION_REQUEST_EVENT, { ...request, result: { kind: "text" as const } });
+		assert.equal((await responsePromise as SubagentDelegationResponse).status, "completed");
+		assert.equal(updates.length, 3);
+		for (const update of updates) assert.equal(update.usage, undefined);
+		bridge.dispose();
+	});
+
+	it("always delivers the complete structured terminal error after quiet heartbeats", async () => {
+		const events = new FakeEvents();
+		const updates: SubagentDelegationUpdate[] = [];
+		events.on(SUBAGENT_DELEGATION_UPDATE_EVENT, (payload) => updates.push(payload as SubagentDelegationUpdate));
+		const bridge = registerPromptTemplateDelegationBridge({
+			events,
+			getContext: () => ({ cwd: "/repo" }),
+			execute: async () => { throw new Error("legacy executor must remain separate"); },
+			executeStructured: async (_id, _params, _signal, _ctx, onUpdate) => {
+				const progress = { index: 0, agent: "reviewer", currentTool: "read", recentOutput: ["Reading evidence"], toolCount: 1, tokens: 8, durationMs: 1_000 };
+				onUpdate({ details: { mode: "single", runId: "run-error", results: [{ agent: "reviewer", model: "openai/gpt-5" }], progress: [progress] } });
+				onUpdate({ details: { mode: "single", runId: "run-error", results: [{ agent: "reviewer", model: "openai/gpt-5" }], progress: [{ ...progress, durationMs: 2_000 }] } });
+				return {
+					isError: true,
+					content: [{ type: "text", text: "full provider error" }],
+					details: {
+						mode: "single",
+						runId: "run-error",
+						results: [{ agent: "reviewer", exitCode: 1, error: "full provider error", model: "openai/gpt-5", usage: { input: 4, output: 2, cacheRead: 1, cacheWrite: 0, cost: 0.01, turns: 1 } }],
+					},
+				};
+			},
+		});
+		const responsePromise = once(events, SUBAGENT_DELEGATION_RESPONSE_EVENT);
+		events.emit(SUBAGENT_DELEGATION_REQUEST_EVENT, { ...request, result: { kind: "text" as const } });
+		const response = await responsePromise as SubagentDelegationResponse;
+		assert.equal(updates.length, 1);
+		assert.deepEqual(response, {
+			requestId: "attempt-1",
+			ownerRunId: "owner-1",
+			nodeId: "node-1",
+			status: "failed",
+			runId: "run-error",
+			agent: "reviewer",
+			model: "openai/gpt-5",
+			exitCode: 1,
+			error: "full provider error",
+			usage: { input: 4, output: 2, cacheRead: 1, cacheWrite: 0, cost: 0.01, turns: 1, toolCalls: 0, durationMs: 0 },
+		} satisfies SubagentDelegationResponse);
 		bridge.dispose();
 	});
 
@@ -234,6 +531,7 @@ describe("public subagent delegation contract", () => {
 			bridge.dispose();
 		}
 	});
+
 
 	it("isolates logical-node ownership, exact cancellation, pre-cancellation, and reuse", async () => {
 		const events = new FakeEvents();

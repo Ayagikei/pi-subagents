@@ -52,24 +52,27 @@ describe("slash subagent bridge requester context", () => {
     await done;
   });
 
-  it("rejects direct execution inputs before executor dispatch", async () => {
+  it("passes structured single-child execution to the direct path", async () => {
     const events = eventBus();
-    let executeCalls = 0;
+    let executedParams: any;
     registerSlashSubagentBridge({
       events,
       getContext: () => ({ cwd: "/repo" }) as any,
-      execute: async () => {
-        executeCalls++;
-        return { content: [{ type: "text", text: "unexpected" }], details: { mode: "single", results: [] } } as any;
+      execute: async (_id, params) => {
+        executedParams = params;
+        return { content: [{ type: "text", text: "ok" }], details: { mode: "workflow", results: [] } } as any;
       },
     });
 
     const done = new Promise<void>((resolve, reject) => {
       events.on(RESPONSE, (data: any) => {
         try {
-          assert.equal(data.isError, true);
-          assert.match(data.errorText, /Direct execution was removed/);
-          assert.equal(executeCalls, 0);
+          assert.equal(data.isError, false);
+          assert.equal(executedParams.agent, "worker");
+          assert.equal(executedParams.task, "work");
+          assert.equal(executedParams.async, false);
+          assert.equal(executedParams.output, true);
+          assert.equal(executedParams.workflowScript, undefined);
           resolve();
         } catch (error) {
           reject(error);
@@ -77,7 +80,7 @@ describe("slash subagent bridge requester context", () => {
       });
     });
 
-    events.emit(REQUEST, { requestId: "legacy-single", params: { agent: "worker", task: "work" } });
+    events.emit(REQUEST, { requestId: "structured-single", params: { agent: "worker", task: "work", async: false } });
     await done;
   });
 
@@ -97,7 +100,7 @@ describe("slash subagent bridge requester context", () => {
       events.on(RESPONSE, (data: any) => {
         try {
           assert.equal(data.isError, true);
-          assert.match(data.errorText, /removed.*workflowScript/i);
+          assert.match(data.errorText, /removed.*workflow script/i);
           assert.equal(executeCalls, 0);
           resolve();
         } catch (error) {

@@ -4,6 +4,16 @@ import * as path from "node:path";
 export const CURSOR_ACTIVITY_LOG_ENV = "PI_CURSOR_ACTIVITY_LOG";
 export const CURSOR_ACTIVITY_LOG_FILENAME = "cursor-activity.jsonl";
 
+/** Shared with pi-cursor-sdk, including sessions that never write a session file. */
+export function bindCursorActivityLog(sessionId: string, logPath: string): () => void {
+	const key = Symbol.for("pi-cursor-sdk.activity-log-bindings.v1");
+	const host = globalThis as typeof globalThis & { [key: symbol]: Map<string, { path: string }> | undefined };
+	const bindings = host[key] ??= new Map();
+	const entry = { path: path.resolve(logPath) };
+	bindings.set(sessionId, entry);
+	return () => { if (bindings.get(sessionId) === entry) bindings.delete(sessionId); };
+}
+
 export type CursorActivityEventType = "cursor.tool.started" | "cursor.tool.completed";
 
 export interface CursorActivityRecord {

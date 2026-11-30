@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import type { AsyncJobStep, NestedRunSummary, SubagentState } from "../shared/types.ts";
 import { formatDuration } from "../shared/formatters.ts";
 import { createPiloActivityWriter } from "./pilo-activity.ts";
+import { isStaleExtensionContextError } from "../shared/extension-context.ts";
 
 export interface ActivityEntry {
 	id: string;
@@ -165,7 +166,7 @@ export function createActivityPublisher(options: { events: ExtensionAPI["events"
  };
 	let timer: ReturnType<typeof setInterval> | undefined;
 	let lastStatus: string | undefined;
-	const publish = () => {
+	const publishCurrent = () => {
 		if (!ctx || !options.state.currentSessionId) return;
 		const snapshot = projectActivitySnapshot(options.state, Date.now(), options.available?.() ?? true);
 		deliver(snapshot);
@@ -175,6 +176,7 @@ export function createActivityPublisher(options: { events: ExtensionAPI["events"
 			lastStatus = text;
 		}
 	};
+	const publish = () => { try { publishCurrent(); } catch (error) { if (!isStaleExtensionContextError(error)) throw error; ctx = undefined; } };
 	const unsubscribe = options.events.on("subagent:activity-request", (payload: unknown) => {
 		const requested = (payload as { sessionId?: string } | undefined)?.sessionId;
 		if (requested !== undefined && requested !== options.state.currentSessionId) return;
@@ -194,8 +196,10 @@ export function createActivityPublisher(options: { events: ExtensionAPI["events"
 		dispose() {
 			if (timer) clearInterval(timer);
 			timer = undefined;
+			try {
 			if (ctx && options.state.currentSessionId) deliver(projectActivitySnapshot(options.state, Date.now(), false));
 			if (ctx?.hasUI) { try { ctx.ui.setStatus("subagent-activity", undefined); } catch { /* Context may already be stale on reload. */ } }
+			} catch { /* The replaced session manager may already be invalid; teardown must still unsubscribe. */ }
 			ctx = undefined;
 			unsubscribe();
 		},

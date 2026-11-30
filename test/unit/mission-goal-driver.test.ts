@@ -7,6 +7,7 @@ import { handleMissionAction } from "../../src/missions/actions.ts";
 import { collectGoalContinuationNotices } from "../../src/missions/goal-driver.ts";
 import { createMission, readMission, resolveMissionStoreLocation, updateMission } from "../../src/missions/store.ts";
 import { missionStatePath } from "../../src/missions/workflow-state.ts";
+import type { RetainedChild } from "../../src/runs/background/retained-children.ts";
 
 function fixture() {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-goal-mission-"));
@@ -46,7 +47,7 @@ describe("goal mission continuation", () => {
 			const resumed = collectGoalContinuationNotices({
 				location: test.location,
 				ownerSessionId: "session-1",
-				retainedChildren: [{ runId: "child-review", parentRunId: "workflow-1", agent: "reviewer", taskSummary: "Review", completedAt: 1, sessionPath: "/tmp/child.jsonl" }],
+				retainedChildren: [{ runId: "child-review", parentRunId: "workflow-1", state: "complete", agent: "reviewer", taskSummary: "Review", completedAt: 1, sessionPath: "/tmp/child.jsonl", resumability: { state: "resumable", sessionPath: "/tmp/child.jsonl" } }],
 				turnId: 3,
 			});
 			assert.equal(resumed.length, 1);
@@ -62,6 +63,70 @@ describe("goal mission continuation", () => {
 			fs.rmSync(test.root, { recursive: true, force: true });
 		}
 	});
+
+	for (const damaged of [
+		{ name: "malformed linked-run JSON", contents: "{not-json", file: "run" },
+		{ name: "null linked-run status", contents: "null", file: "run" },
+		{ name: "array linked-run status", contents: "[]", file: "run" },
+		{ name: "missing linked-run state", contents: "{}", file: "run" },
+		{ name: "malformed mission state", contents: "{not-json", file: "mission" },
+	]) {
+		it(`isolates ${damaged.name} without suppressing healthy goal notices`, () => {
+			const test = fixture();
+			try {
+				const broken = createMission(test.location, {
+					title: "Broken linked run",
+					objective: "Recover corrupt state",
+					goal: true,
+					budget: { tokens: 100 },
+					status: "active",
+					ownerSessionId: "session-1",
+				});
+				const brokenDir = path.join(test.root, "broken-run");
+				fs.mkdirSync(brokenDir);
+				fs.writeFileSync(path.join(brokenDir, "status.json"), damaged.file === "run" ? damaged.contents : JSON.stringify({ state: "complete" }), "utf-8");
+				updateMission(test.location, broken.id, {
+					addRuns: [{ runId: "broken-workflow", mode: "workflow", asyncDir: brokenDir, status: "running" }],
+				});
+				if (damaged.file === "mission") {
+					const statePath = missionStatePath(test.location, broken.id);
+					fs.mkdirSync(path.dirname(statePath), { recursive: true });
+					fs.writeFileSync(statePath, damaged.contents, "utf-8");
+				}
+
+				const healthy = createMission(test.location, {
+					title: "Healthy mission",
+					objective: "Continue healthy work",
+					goal: true,
+					budget: { tokens: 100 },
+					status: "active",
+					ownerSessionId: "session-1",
+				});
+				const errors: Array<{ missionId: string; error: unknown }> = [];
+				const notices = collectGoalContinuationNotices({
+					location: test.location,
+					ownerSessionId: "session-1",
+					retainedChildren: [],
+					turnId: 7,
+					now: 123,
+					onError: (missionId, error) => errors.push({ missionId, error }),
+				});
+
+				assert.equal(notices.length, 1);
+				assert.equal(notices[0]!.missionId, healthy.id);
+				assert.match(notices[0]!.message, /Next ready action: Continue objective: Continue healthy work/);
+				assert.equal(errors.length, 1);
+				assert.equal(errors[0]!.missionId, broken.id);
+				if (damaged.file === "run") {
+					assert.match(errors[0]!.error instanceof Error ? errors[0]!.error.message : String(errors[0]!.error), /status\.json/);
+				} else {
+					assert.ok(errors[0]!.error instanceof SyntaxError);
+				}
+			} finally {
+				fs.rmSync(test.root, { recursive: true, force: true });
+			}
+		});
+	}
 
 	it("resumes retained children from the latest linked run", () => {
 		const test = fixture();
@@ -85,8 +150,8 @@ describe("goal mission continuation", () => {
 				location: test.location,
 				ownerSessionId: "session-1",
 				retainedChildren: [
-					{ runId: "child-old", parentRunId: "workflow-old", agent: "reviewer", taskSummary: "Old", completedAt: 2, sessionPath: "/tmp/old.jsonl" },
-					{ runId: "child-new", parentRunId: "workflow-new", agent: "reviewer", taskSummary: "New", completedAt: 1, sessionPath: "/tmp/new.jsonl" },
+					{ runId: "child-old", parentRunId: "workflow-old", state: "complete", agent: "reviewer", taskSummary: "Old", completedAt: 2, sessionPath: "/tmp/old.jsonl", resumability: { state: "resumable", sessionPath: "/tmp/old.jsonl" } },
+					{ runId: "child-new", parentRunId: "workflow-new", state: "complete", agent: "reviewer", taskSummary: "New", completedAt: 1, sessionPath: "/tmp/new.jsonl", resumability: { state: "resumable", sessionPath: "/tmp/new.jsonl" } },
 				],
 				turnId: 1,
 			});
@@ -94,6 +159,69 @@ describe("goal mission continuation", () => {
 			assert.equal(notices.length, 1);
 			assert.match(notices[0]!.message, /Resume retained child child-new \(reviewer\)/);
 			assert.doesNotMatch(notices[0]!.message, /child-old/);
+		} finally {
+			fs.rmSync(test.root, { recursive: true, force: true });
+		}
+	});
+
+	it("resumes a mission-linked child older than ten unrelated children", () => {
+		const test = fixture();
+		try {
+			const mission = createMission(test.location, {
+				title: "Continue linked work",
+				objective: "Resume the linked worker",
+				goal: true,
+				budget: { tokens: 100 },
+				status: "active",
+				ownerSessionId: "session-1",
+			});
+			updateMission(test.location, mission.id, { addRuns: [{ runId: "workflow-mission", mode: "workflow", status: "complete" }] });
+			const retainedChildren: RetainedChild[] = [
+				...Array.from({ length: 10 }, (_, offset) => {
+					const index = 10 - offset;
+					return { runId: `child-${index}`, parentRunId: `workflow-unrelated-${index}`, state: "complete" as const, agent: "worker", taskSummary: "Unrelated", completedAt: index, resumability: { state: "resumable" as const, sessionPath: `/tmp/child-${index}.jsonl` } };
+				}),
+				{ runId: "child-0", parentRunId: "workflow-mission", state: "complete", agent: "worker", taskSummary: "Linked", completedAt: 0, resumability: { state: "resumable", sessionPath: "/tmp/child-0.jsonl" } },
+			];
+			const notices = collectGoalContinuationNotices({
+				location: test.location,
+				ownerSessionId: "session-1",
+				retainedChildren,
+				turnId: 1,
+			});
+
+			assert.equal(retainedChildren.length, 11);
+			assert.equal(notices.length, 1);
+			assert.match(notices[0]!.message, /Resume retained child child-0 \(worker\)/);
+			assert.doesNotMatch(notices[0]!.message, /child-10/);
+		} finally {
+			fs.rmSync(test.root, { recursive: true, force: true });
+		}
+	});
+
+	it("does not resume non-resumable retained children from goal notices", () => {
+		const test = fixture();
+		try {
+			const mission = createMission(test.location, {
+				title: "Ship auth refresh",
+				objective: "Implement and validate token refresh",
+				goal: true,
+				budget: { tokens: 100 },
+				status: "active",
+				ownerSessionId: "session-1",
+			});
+			updateMission(test.location, mission.id, { addRuns: [{ runId: "workflow-stopped", mode: "workflow", status: "complete" }] });
+
+			const notices = collectGoalContinuationNotices({
+				location: test.location,
+				ownerSessionId: "session-1",
+				retainedChildren: [{ runId: "child-stopped", parentRunId: "workflow-stopped", state: "stopped", agent: "worker", taskSummary: "Stopped", completedAt: 1, resumability: { state: "not-resumable", reason: "stopped run" } }],
+				turnId: 1,
+			});
+
+			assert.equal(notices.length, 1);
+			assert.doesNotMatch(notices[0]!.message, /Resume retained child/);
+			assert.match(notices[0]!.message, /Next ready action: Continue objective: Implement and validate token refresh/);
 		} finally {
 			fs.rmSync(test.root, { recursive: true, force: true });
 		}

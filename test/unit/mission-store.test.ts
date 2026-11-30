@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import { handleMissionAction } from "../../src/missions/actions.ts";
+import { prepareMissionLaunch } from "../../src/missions/lifecycle.ts";
 import {
 	createMission,
 	listGlobalMissions,
@@ -24,6 +25,19 @@ function fixture() {
 	return { root, projectRoot, agentDir, location };
 }
 
+// The real project sits one level deeper than the link, so "../x" names different
+// directories when resolved from each path.
+function symlinkedFixture() {
+	// .native also expands Windows 8.3 short names (RUNNER~1), matching the store's canonical root.
+	const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-missions-")));
+	const realRoot = path.join(root, "physical", "project");
+	const linkRoot = path.join(root, "link");
+	const agentDir = path.join(root, "agent");
+	fs.mkdirSync(realRoot, { recursive: true });
+	fs.symlinkSync(realRoot, linkRoot, process.platform === "win32" ? "junction" : "dir");
+	return { root, realRoot, linkRoot, agentDir };
+}
+
 async function waitForFile(filePath: string, timeoutMs = 10_000): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
@@ -34,6 +48,97 @@ async function waitForFile(filePath: string, timeoutMs = 10_000): Promise<void> 
 }
 
 describe("mission store", () => {
+	it("stores default missions outside the project and preserves configured project storage", () => {
+		const test = fixture();
+		try {
+			assert.equal(path.relative(test.projectRoot, test.location.missionDir).startsWith(".."), true);
+			assert.equal(test.location.missionDir.startsWith(path.join(test.agentDir, "missions", "projects")), true);
+			assert.equal(
+				resolveMissionStoreLocation({ projectRoot: test.projectRoot, agentDir: test.agentDir, config: { directory: ".pi/subagents/missions" } }).missionDir,
+				path.join(test.projectRoot, ".pi/subagents", "missions"),
+			);
+		} finally {
+			fs.rmSync(test.root, { recursive: true, force: true });
+		}
+	});
+
+	it("finds a mission through a symlinked project root and its real path", () => {
+		const test = symlinkedFixture();
+		// prepareMissionLaunch takes no agentDir, so point the default at the fixture.
+		const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = test.agentDir;
+		try {
+			for (const [from, to] of [[test.realRoot, test.linkRoot], [test.linkRoot, test.realRoot]]) {
+				const created = handleMissionAction("mission.create", { mission: { title: "Linked", objective: "Find me" } }, { cwd: from, agentDir: test.agentDir });
+				const missionId = created.details?.missionId;
+				assert.ok(missionId);
+				const ctx = { cwd: to, agentDir: test.agentDir };
+				assert.equal(handleMissionAction("mission.show", { missionId }, ctx).details?.mission?.id, missionId);
+				assert.equal(prepareMissionLaunch({ projectRoot: to, params: { missionId } })?.missionId, missionId);
+			}
+			const missingRoot = path.join(test.realRoot, "not", "created");
+			const beforeCreate = resolveMissionStoreLocation({ projectRoot: path.join(test.linkRoot, "not", "created"), agentDir: test.agentDir });
+			assert.equal(beforeCreate.projectRoot, missingRoot);
+			fs.mkdirSync(missingRoot, { recursive: true });
+			assert.equal(resolveMissionStoreLocation({ projectRoot: missingRoot, agentDir: test.agentDir }).missionDir, beforeCreate.missionDir);
+		} finally {
+			if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+			fs.rmSync(test.root, { recursive: true, force: true });
+		}
+	});
+
+	it("reports a project root it cannot resolve instead of guessing a store", { skip: process.platform === "win32" ? "symlink loops need privileges on Windows" : undefined }, () => {
+		const test = symlinkedFixture();
+		try {
+			const loop = path.join(test.root, "loop");
+			fs.symlinkSync(loop, loop);
+			assert.throws(() => resolveMissionStoreLocation({ projectRoot: path.join(loop, "project"), agentDir: test.agentDir }), { code: "ELOOP" });
+		} finally {
+			fs.rmSync(test.root, { recursive: true, force: true });
+		}
+	});
+
+	it("expands configured relative paths against the project root as given", () => {
+		const test = symlinkedFixture();
+		try {
+			const configured = resolveMissionStoreLocation({
+				projectRoot: test.linkRoot,
+				agentDir: test.agentDir,
+				config: { directory: "../missions", globalIndexDir: "../index" },
+			});
+			assert.equal(configured.projectRoot, test.linkRoot);
+			assert.equal(configured.missionDir, path.join(test.root, "missions"));
+			assert.equal(configured.globalIndexDir, path.join(test.root, "index"));
+			const indexOnly = resolveMissionStoreLocation({ projectRoot: test.linkRoot, agentDir: test.agentDir, config: { globalIndexDir: "../index" } });
+			assert.equal(indexOnly.globalIndexDir, path.join(test.root, "index"));
+			assert.equal(indexOnly.missionDir, resolveMissionStoreLocation({ projectRoot: test.realRoot, agentDir: test.agentDir }).missionDir);
+		} finally {
+			fs.rmSync(test.root, { recursive: true, force: true });
+		}
+	});
+
+	it("finds a mission through a differently cased project root on a case-insensitive filesystem", (t) => {
+		const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-missions-")));
+		try {
+			const upper = path.join(root, "Project");
+			const lower = path.join(root, "project");
+			fs.mkdirSync(upper);
+			if (!fs.existsSync(lower)) {
+				t.skip("case-sensitive filesystem");
+				return;
+			}
+			const agentDir = path.join(root, "agent");
+			const created = handleMissionAction("mission.create", { mission: { title: "Cased", objective: "Find me" } }, { cwd: upper, agentDir });
+			const missionId = created.details?.missionId;
+			assert.ok(missionId);
+			assert.equal(handleMissionAction("mission.show", { missionId }, { cwd: lower, agentDir }).details?.mission?.id, missionId);
+			assert.equal(resolveMissionStoreLocation({ projectRoot: lower, agentDir }).missionDir, resolveMissionStoreLocation({ projectRoot: upper, agentDir }).missionDir);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it("creates, reads, updates, lists, and globally indexes project missions", () => {
 		const test = fixture();
 		try {
@@ -284,6 +389,36 @@ describe("mission store", () => {
 		}
 	});
 
+	it("does not reclaim a live replacement owner after observing a reused pid identity", () => {
+		const test = fixture();
+		try {
+			const mission = createMission(test.location, { title: "Replacement owner", objective: "Keep a reused pid lock safe" });
+			const statePath = missionStatePath(test.location, mission.id);
+			const lockPath = `${statePath}.lock`;
+			const ownerPath = path.join(lockPath, "owner.json");
+			const reusedPid = process.pid + 100_000;
+			const replacementOwner = { pid: reusedPid, token: "replacement", createdAt: Date.now(), processKey: "replacement-process" };
+			fs.mkdirSync(lockPath, { recursive: true });
+			fs.writeFileSync(ownerPath, JSON.stringify({ pid: reusedPid, token: "old", createdAt: Date.now(), processKey: "old-process" }), "utf-8");
+
+			let currentIdentity = "old-process";
+			const state = createMissionWorkflowState(test.location, mission.id, {
+				isProcessAlive: (pid) => pid === reusedPid,
+				getProcessStartKey: (pid) => pid === reusedPid ? currentIdentity : "current-process",
+				retryDelaysMs: [],
+			});
+
+			assert.throws(() => state.set("reviewer", "ready"), /Timed out acquiring mission state lock/);
+			fs.writeFileSync(ownerPath, JSON.stringify(replacementOwner), "utf-8");
+			currentIdentity = "replacement-process";
+			assert.throws(() => state.set("reviewer", "ready"), /Timed out acquiring mission state lock/);
+			assert.deepEqual(JSON.parse(fs.readFileSync(ownerPath, "utf-8")), replacementOwner);
+			assert.equal(fs.existsSync(statePath), false);
+		} finally {
+			fs.rmSync(test.root, { recursive: true, force: true });
+		}
+	});
+
 	it("serializes competing abandoned-lock recovery", async () => {
 		const test = fixture();
 		try {
@@ -309,7 +444,8 @@ describe("mission store", () => {
 				});
 				child.stderr?.on("data", (chunk) => { stderr += String(chunk); });
 				return new Promise<void>((resolve, reject) => {
-					const timeout = setTimeout(() => { child.kill(); reject(new Error(`${key} writer timed out`)); }, 5_000);
+					// On Windows each writer cold-starts Node and spawns powershell.exe for lock process identity, so 5s was too short under CI load.
+					const timeout = setTimeout(() => { child.kill(); reject(new Error(`${key} writer timed out`)); }, 20_000);
 					child.on("exit", (code, signal) => {
 						clearTimeout(timeout);
 						if (code === 0 && signal === null) resolve();
@@ -330,15 +466,13 @@ describe("mission store", () => {
 		}
 	});
 
-	it("loads older records that do not have receipts or objective", () => {
+	it("loads older records that do not have receipts", () => {
 		const test = fixture();
 		try {
 			const created = createMission(test.location, { title: "Older record", objective: "Stay readable" });
 			const recordPath = path.join(test.location.missionDir, `${created.id}.json`);
 			const raw = JSON.parse(fs.readFileSync(recordPath, "utf-8")) as Record<string, unknown>;
 			delete raw.receipts;
-			delete raw.objective;
-			raw.goal = "Stay readable";
 			fs.writeFileSync(recordPath, JSON.stringify(raw), "utf-8");
 
 			const mission = readMission(test.location, created.id);

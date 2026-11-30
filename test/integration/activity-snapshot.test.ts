@@ -24,7 +24,7 @@ test("session load retains genuine paused status and stale PID reconciliation wi
 			fs.mkdirSync(dir);
 			fs.writeFileSync(path.join(dir, "status.json"), JSON.stringify({ runId: id, sessionId: "s", mode, state: status, pid: 12345, startedAt: 10, lastActivityAt: 15, lastUpdate: 20, ...(mode === "workflow" ? { steps: [] } : { steps: [{ agent: id, status: "running", startedAt: 10, lastActivityAt: 15 }] }) }));
 			fs.writeFileSync(path.join(dir, "events.jsonl"), "not an event\n");
-			if (status === "running") updateActiveRunIndex(dir, status);
+			updateActiveRunIndex(dir, status);
 		}
 		tracker.restoreActiveJobs(undefined, true);
 		const snapshot = projectActivitySnapshot(s, 1000, tracker.activityAvailable());
@@ -77,11 +77,12 @@ test("reload retains current-session paused agents/workflows independently of fo
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "activity-paused-history-"));
 		const s = state();
 		const tracker = createAsyncJobTracker({ events: { emit: () => {} } } as never, s, root);
-		const write = (id: string, sessionId: string, state: string, mode: string, time: number) => {
+		const write = (id: string, sessionId: string, state: "paused" | "complete", mode: string, time: number) => {
 			const dir = path.join(root, id);
 			fs.mkdirSync(dir);
 			fs.writeFileSync(path.join(dir, "status.json"), JSON.stringify({ runId: id, sessionId, state, mode, startedAt: time, lastUpdate: time, steps: mode === "workflow" ? [] : [{ agent: id, status: state, startedAt: time }] }));
 			fs.utimesSync(path.join(dir, "status.json"), time, time);
+			updateActiveRunIndex(dir, state);
 		};
 		try {
 			write("paused-agent", "s", "paused", "single", 1);
@@ -117,6 +118,7 @@ test("reload tracks terminal roots with live detached descendants until nested c
 	const runDir = path.join(root, id);
 	fs.mkdirSync(runDir);
 	fs.writeFileSync(path.join(runDir, "status.json"), JSON.stringify({ runId: id, sessionId: "s", mode: "single", state: "complete", startedAt: 1, endedAt: 2, steps: [{ agent: "root-agent", status: "complete" }] }));
+	updateActiveRunIndex(runDir, "complete");
 	const child = { id: "detached-child", parentRunId: id, parentStepIndex: 0, depth: 1, path: [{ runId: id, stepIndex: 0 }], mode: "single" as const, state: "running" as const, agent: "detached-worker", startedAt: 3, lastActivityAt: 4 };
 	writeNestedEvent(route, { type: "subagent.nested.started", ts: 3, parentRunId: id, parentStepIndex: 0, child });
 	// Even a root older than the terminal-history window must keep its live child.
@@ -124,8 +126,9 @@ test("reload tracks terminal roots with live detached descendants until nested c
 		const dir = path.join(root, `newer-completed-${i}`);
 		fs.mkdirSync(dir);
 		fs.writeFileSync(path.join(dir, "status.json"), JSON.stringify({ runId: `newer-completed-${i}`, sessionId: "s", state: "complete", mode: "single", startedAt: 10 + i, lastUpdate: 10 + i, steps: [{ agent: `done-${i}`, status: "complete" }] }));
+		updateActiveRunIndex(dir, "complete");
 	}
-	const tracker = createAsyncJobTracker({ events: { emit: () => {} } } as never, s, root, { pollIntervalMs: 60000, completionRetentionMs: 30 });
+	const tracker = createAsyncJobTracker({ events: { emit: () => {} } } as never, s, root, { pollIntervalMs: 50, completionRetentionMs: 30 });
 	try {
 		tracker.restoreActiveJobs(undefined, true);
 		assert.equal(projectActivitySnapshot(s, 10).entries.find(e => e.agent === "detached-worker")?.state, "running");
