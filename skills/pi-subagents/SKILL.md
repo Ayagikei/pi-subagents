@@ -7,7 +7,7 @@ description: Delegate work to builtin or custom Pi subagents through single-chil
 
 This skill is for the parent orchestrator only. Do not inject it into ordinary children or let them orchestrate. A delegated fanout child may use `subagent` only when its resolved tools include it and only for the assigned fanout.
 
-Use `workflowScript` for every execution. For one child, use `return runs.run("main", { agent, task })`; for coordinated work, use `runs.all([...])` or ordinary JavaScript for sequence, branching, retries, gates, and aggregation. Workflows start asynchronously by default; use `async:false` only for small foreground work.
+Use `workflowScript` for every native Pi subagent execution. For one child, use `return runs.run("main", { agent, task })`; for coordinated work, use `runs.all([...])` or ordinary JavaScript for sequence, branching, retries, and aggregation. Workflows start asynchronously by default; use `async:false` only for small foreground work.
 
 ## Progressive Disclosure
 
@@ -16,6 +16,7 @@ Before acting, use `read` to load only the references needed for the current ope
 | Need | Reference |
 | --- | --- |
 | Delegation decisions, roles, prompting, tool vs slash-command choice | `references/prompting-and-roles.md` |
+| User explicitly requests Gemini or `agy` as a builder | `references/agy-gemini-builder.md` |
 | Execution, async, resume/steer/stop, schedules, missions, fork, watchdog, oracle, intercom | `references/execution-controls.md` |
 | Agent/chain management, authoring, prompt templates, extension RPC | `references/management-authoring-rpc.md` |
 | Safety constraints, error handling, and standard recipes | `references/constraints-and-recipes.md` |
